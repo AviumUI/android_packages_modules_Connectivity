@@ -60,6 +60,7 @@ class BpfExistenceTest : public ::testing::Test {
 // Provided by *current* mainline module for S+ devices
 static const set<string> MAINLINE_FOR_S_PLUS = {
     TETHERING "map_offload_tether_dev_map",
+    TETHERING "map_offload_tether_client_stats_map",
     TETHERING "map_offload_tether_downstream4_map",
     TETHERING "map_offload_tether_downstream64_map",
     TETHERING "map_offload_tether_downstream6_map",

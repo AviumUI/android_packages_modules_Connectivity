@@ -40,16 +40,24 @@ public final class TetheredClient implements Parcelable {
     private final List<AddressInfo> mAddresses;
     // TODO: use an @IntDef here
     private final int mTetheringType;
+    private final int mStatsTag;
 
     public TetheredClient(@NonNull MacAddress macAddress,
             @NonNull Collection<AddressInfo> addresses, int tetheringType) {
+        this(macAddress, addresses, tetheringType, makeStatsTag(macAddress, tetheringType));
+    }
+
+    private TetheredClient(@NonNull MacAddress macAddress,
+            @NonNull Collection<AddressInfo> addresses, int tetheringType, int statsTag) {
         mMacAddress = macAddress;
         mAddresses = new ArrayList<>(addresses);
         mTetheringType = tetheringType;
+        mStatsTag = statsTag;
     }
 
     private TetheredClient(@NonNull Parcel in) {
-        this(in.readParcelable(null), in.createTypedArrayList(AddressInfo.CREATOR), in.readInt());
+        this(in.readParcelable(null), in.createTypedArrayList(AddressInfo.CREATOR), in.readInt(),
+                in.readInt());
     }
 
     @Override
@@ -57,6 +65,7 @@ public final class TetheredClient implements Parcelable {
         dest.writeParcelable(mMacAddress, flags);
         dest.writeTypedList(mAddresses);
         dest.writeInt(mTetheringType);
+        dest.writeInt(mStatsTag);
     }
 
     /**
@@ -84,6 +93,14 @@ public final class TetheredClient implements Parcelable {
     }
 
     /**
+     * Get the tag used by NetworkStats to attribute tethering usage to this client.
+     * @hide
+     */
+    public int getStatsTag() {
+        return mStatsTag;
+    }
+
+    /**
      * Return a new {@link TetheredClient} that has all the attributes of this instance, plus the
      * {@link AddressInfo} of the provided {@link TetheredClient}.
      *
@@ -95,12 +112,12 @@ public final class TetheredClient implements Parcelable {
                 mAddresses.size() + other.mAddresses.size());
         newAddresses.addAll(mAddresses);
         newAddresses.addAll(other.mAddresses);
-        return new TetheredClient(mMacAddress, newAddresses, mTetheringType);
+        return new TetheredClient(mMacAddress, newAddresses, mTetheringType, mStatsTag);
     }
 
     @Override
     public int hashCode() {
-        return Objects.hash(mMacAddress, mAddresses, mTetheringType);
+        return Objects.hash(mMacAddress, mAddresses, mTetheringType, mStatsTag);
     }
 
     @Override
@@ -109,7 +126,8 @@ public final class TetheredClient implements Parcelable {
         final TetheredClient other = (TetheredClient) obj;
         return mMacAddress.equals(other.mMacAddress)
                 && mAddresses.equals(other.mAddresses)
-                && mTetheringType == other.mTetheringType;
+                && mTetheringType == other.mTetheringType
+                && mStatsTag == other.mStatsTag;
     }
 
     /**
@@ -234,6 +252,20 @@ public final class TetheredClient implements Parcelable {
         return "TetheredClient {hwAddr " + mMacAddress
                 + ", addresses " + mAddresses
                 + ", tetheringType " + mTetheringType
+                + ", statsTag " + mStatsTag
                 + "}";
+    }
+
+    /** @hide */
+    public static int makeStatsTag(@NonNull MacAddress macAddress, int tetheringType) {
+        int hash = 0x811c9dc5;
+        final byte[] bytes = macAddress.toByteArray();
+        for (byte b : bytes) {
+            hash ^= b & 0xff;
+            hash *= 0x01000193;
+        }
+        hash ^= tetheringType & 0xff;
+        hash *= 0x01000193;
+        return 0x40000000 | (hash & 0x3fffffff);
     }
 }

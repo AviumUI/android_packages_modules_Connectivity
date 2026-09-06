@@ -48,6 +48,10 @@ DEFINE_BPF_MAP_RO(tether_error_map, ARRAY, uint32_t, uint32_t, BPF_TETHER_ERR__M
 // Tethering stats, indexed by upstream interface.
 DEFINE_BPF_MAP_GRW(tether_stats_map, HASH, TetherStatsKey, TetherStatsValue, 16, AID_NETWORK_STACK)
 
+// Tethering stats, indexed by upstream interface, downstream interface and client MAC address.
+DEFINE_BPF_MAP_GRW(tether_client_stats_map, HASH, TetherClientStatsKey, TetherStatsValue, 256,
+                   AID_NETWORK_STACK)
+
 // Tethering data limit, indexed by upstream interface.
 // (tethering allowed when stats[iif].rxBytes + stats[iif].txBytes < limit[iif])
 DEFINE_BPF_MAP_GRW(tether_limit_map, HASH, TetherLimitKey, TetherLimitValue, 16, AID_NETWORK_STACK)
@@ -62,6 +66,31 @@ DEFINE_BPF_MAP_GRW(tether_downstream64_map, HASH, TetherDownstream64Key, TetherD
 
 DEFINE_BPF_MAP_GRW(tether_upstream6_map, HASH, TetherUpstream6Key, Tether6Value, 64,
                    AID_NETWORK_STACK)
+
+static inline __always_inline TetherStatsValue* get_client_stats(const uint32_t upstream,
+                                                       const uint32_t downstream,
+                                                       const uint8_t client_mac[ETH_ALEN]) {
+    TetherClientStatsKey key = {
+            .upstreamIfindex = upstream,
+            .downstreamIfindex = downstream,
+    };
+    __builtin_memcpy(key.clientMac, client_mac, ETH_ALEN);
+
+    TetherStatsValue* value = bpf_tether_client_stats_map_lookup_elem(&key);
+    if (!value) {
+        TetherStatsValue new_value = {};
+        bpf_tether_client_stats_map_update_elem(&key, &new_value, BPF_NOEXIST);
+        value = bpf_tether_client_stats_map_lookup_elem(&key);
+    }
+    return value;
+}
+
+static inline __always_inline void update_client_stats(const bool down, TetherStatsValue* value,
+                                                       const uint64_t packets,
+                                                       const uint64_t bytes) {
+    __sync_fetch_and_add(down ? &value->rxPackets : &value->txPackets, packets);
+    __sync_fetch_and_add(down ? &value->rxBytes : &value->txBytes, bytes);
+}
 
 function long do_forward6(struct __sk_buff* skb,
                           const struct rawip_bool rawip,
@@ -173,6 +202,15 @@ function long do_forward6(struct __sk_buff* skb,
     // If we don't have anywhere to put stats, then abort...
     if (!stat_v) TC_PUNT(NO_STATS_ENTRY);
 
+    // Reserve client accounting before rewriting the packet or updating upstream totals.
+    // If the client map is full, the unmodified packet takes the software accounting path.
+    // A raw-IP ingress has no client MAC; never interpret its IP header as an Ethernet MAC.
+    if (!stream.down && !is_ethernet) TC_PUNT(NO_STATS_ENTRY);
+    TetherStatsValue* client_stat_v = get_client_stats(stat_and_limit_k,
+            stream.down ? v->oif : skb->ifindex,
+            stream.down ? v->macHeader.h_dest : eth->h_source);
+    if (!client_stat_v) TC_PUNT(NO_STATS_ENTRY);
+
     uint64_t* limit_v = bpf_tether_limit_map_lookup_elem(&stat_and_limit_k);
 
     // If we don't have a limit, then abort...
@@ -248,6 +286,7 @@ function long do_forward6(struct __sk_buff* skb,
 
     __sync_fetch_and_add(stream.down ? &stat_v->rxPackets : &stat_v->txPackets, packets);
     __sync_fetch_and_add(stream.down ? &stat_v->rxBytes : &stat_v->txBytes, L3_bytes);
+    update_client_stats(stream.down, client_stat_v, packets, L3_bytes);
 
     // Overwrite any mac header with the new one
     // For a rawip tx interface it will simply be a bunch of zeroes and later stripped.
@@ -426,6 +465,14 @@ function long do_forward4_bottom(struct __sk_buff* skb,
     // Required IPv4 minimum mtu is 68, below that not clear what we should do, abort...
     if (v->pmtu < 68) TC_PUNT(BELOW_IPV4_MTU);
 
+    // Do not offload a packet whose client cannot be accounted. This check precedes NAT,
+    // TTL changes and all successful-forwarding counter updates.
+    if (!stream.down && !is_ethernet) TC_PUNT(NO_STATS_ENTRY);
+    TetherStatsValue* client_stat_v = get_client_stats(stat_and_limit_k,
+            stream.down ? v->oif : skb->ifindex,
+            stream.down ? v->macHeader.h_dest : eth->h_source);
+    if (!client_stat_v) TC_PUNT(NO_STATS_ENTRY);
+
     // Handling of IPv4 overhead for incoming LRO/GRO packets
     uint64_t packets = 1;
     uint64_t L3_bytes = skb->len - l2_header_size;
@@ -486,6 +533,10 @@ function long do_forward4_bottom(struct __sk_buff* skb,
     // kernel during transmit through a rawip interface.  ie. 'eth' pointer is valid.
     // Additionally note that 'is_ethernet' and 'l2_header_size' are no longer correct.
 
+    __sync_fetch_and_add(stream.down ? &stat_v->rxPackets : &stat_v->txPackets, packets);
+    __sync_fetch_and_add(stream.down ? &stat_v->rxBytes : &stat_v->txBytes, L3_bytes);
+    update_client_stats(stream.down, client_stat_v, packets, L3_bytes);
+
     // Overwrite any mac header with the new one
     // For a rawip tx interface it will simply be a bunch of zeroes and later stripped.
     *eth = v->macHeader;
@@ -530,9 +581,6 @@ function long do_forward4_bottom(struct __sk_buff* skb,
     // This requires the bpf_ktime_get_boot_ns() helper which was added in 5.8,
     // and backported to all Android Common Kernel 4.14+ trees.
     if (updatetime.updatetime) v->last_used = bpf_ktime_get_boot_ns();
-
-    __sync_fetch_and_add(stream.down ? &stat_v->rxPackets : &stat_v->txPackets, packets);
-    __sync_fetch_and_add(stream.down ? &stat_v->rxBytes : &stat_v->txBytes, L3_bytes);
 
     // Redirect to forwarded interface.
     //
