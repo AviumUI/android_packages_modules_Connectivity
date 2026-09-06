@@ -92,6 +92,14 @@ typedef struct {
 } TetherStatsValue;
 STRUCT_SIZE(TetherStatsValue, 6 * 8);  // 48
 
+typedef struct {
+    uint32_t upstreamIfindex;
+    uint32_t downstreamIfindex;
+    uint8_t clientMac[ETH_ALEN];
+    uint8_t zero[2];
+} TetherClientStatsKey;
+STRUCT_SIZE(TetherClientStatsKey, 4 + 4 + 6 + 2);  // 16
+
 typedef uint32_t TetherLimitKey;    // upstream ifindex
 typedef uint64_t TetherLimitValue;  // in bytes
 

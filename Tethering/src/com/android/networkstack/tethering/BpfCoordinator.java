@@ -23,6 +23,7 @@ import static android.net.NetworkStats.SET_DEFAULT;
 import static android.net.NetworkStats.TAG_NONE;
 import static android.net.NetworkStats.UID_ALL;
 import static android.net.NetworkStats.UID_TETHERING;
+import static android.net.TetheringManager.TETHERING_INVALID;
 import static android.net.netstats.provider.NetworkStatsProvider.QUOTA_UNLIMITED;
 import static android.system.OsConstants.ETH_P_IP;
 import static android.system.OsConstants.ETH_P_IPV6;
@@ -46,6 +47,7 @@ import android.net.LinkProperties;
 import android.net.MacAddress;
 import android.net.NetworkStats;
 import android.net.NetworkStats.Entry;
+import android.net.TetheredClient;
 import android.net.TetherOffloadRuleParcel;
 import android.net.ip.IpServer;
 import android.net.netstats.provider.NetworkStatsProvider;
@@ -58,6 +60,7 @@ import android.util.ArrayMap;
 import android.util.ArraySet;
 import android.util.Log;
 import android.util.SparseArray;
+import android.util.SparseIntArray;
 
 import androidx.annotation.NonNull;
 import androidx.annotation.Nullable;
@@ -77,6 +80,7 @@ import com.android.net.module.util.Struct.S32;
 import com.android.net.module.util.Struct.S64;
 import com.android.net.module.util.bpf.Tether4Key;
 import com.android.net.module.util.bpf.Tether4Value;
+import com.android.net.module.util.bpf.TetherClientStatsKey;
 import com.android.net.module.util.bpf.TetherStatsValue;
 import com.android.net.module.util.ip.ConntrackMonitor;
 import com.android.net.module.util.ip.ConntrackMonitor.ConntrackEventConsumer;
@@ -134,6 +138,7 @@ public class BpfCoordinator {
     private static final String TETHER_DOWNSTREAM6_FS_PATH = makeMapPath(DOWNSTREAM, 6);
     private static final String TETHER_UPSTREAM6_FS_PATH = makeMapPath(UPSTREAM, 6);
     private static final String TETHER_STATS_MAP_PATH = makeMapPath("stats");
+    private static final String TETHER_CLIENT_STATS_MAP_PATH = makeMapPath("client_stats");
     private static final String TETHER_LIMIT_MAP_PATH = makeMapPath("limit");
     private static final String TETHER_ERROR_MAP_PATH = makeMapPath("error");
     private static final String TETHER_DEV_MAP_PATH = makeMapPath("dev");
@@ -217,6 +222,15 @@ public class BpfCoordinator {
     // from the BPF maps for each interface.
     private final SparseArray<ForwardedStats> mStats = new SparseArray<>();
 
+    // Maps tethering client stats keys to the last successfully attributed counter values.
+    private final HashMap<TetherClientStatsKey, ForwardedStats> mClientStats = new HashMap<>();
+
+    // Last attributed delta and cumulative unclassified balance per upstream. Carry the balance
+    // across polls because upstream and client maps cannot be sampled atomically.
+    private final SparseArray<ForwardedStats> mLastClientAttributedStats = new SparseArray<>();
+    private final SparseArray<ForwardedStats> mClientUnclassifiedStats = new SparseArray<>();
+    private long mClientStatsMismatchCount;
+
     // Maps upstream interface names to interface quotas.
     // Always contains the latest value received from the framework for each interface, regardless
     // of whether offload is currently running (or is even supported) on that interface. Only
@@ -230,6 +244,9 @@ public class BpfCoordinator {
     // tether stats got from netd because netd reports interface index to present an interface.
     // TODO: Remove the unused interface name.
     private final SparseArray<String> mInterfaceNames = new SparseArray<>();
+
+    // Maps downstream interface indexes to TetheringManager.TETHERING_* types.
+    private final SparseIntArray mDownstreamTypes = new SparseIntArray();
 
     // How IPv6 upstream rules and downstream rules are managed in BpfCoordinator:
     // 1. Each upstream rule represents a downstream interface to an upstream interface forwarding.
@@ -455,6 +472,18 @@ public class BpfCoordinator {
                     S32.class, TetherStatsValue.class);
             } catch (ErrnoException e) {
                 Log.e(TAG, "Cannot create stats map: " + e);
+                return null;
+            }
+        }
+
+        /** Get client stats BPF map. */
+        @Nullable public IBpfMap<TetherClientStatsKey, TetherStatsValue> getBpfClientStatsMap() {
+            if (!isAtLeastS()) return null;
+            try {
+                return new BpfMap<>(TETHER_CLIENT_STATS_MAP_PATH,
+                    TetherClientStatsKey.class, TetherStatsValue.class);
+            } catch (ErrnoException e) {
+                Log.e(TAG, "Cannot create client stats map: " + e);
                 return null;
             }
         }
@@ -867,6 +896,8 @@ public class BpfCoordinator {
             @NonNull final ClientInfo client) {
         if (!isUsingBpf()) return;
 
+        rememberDownstreamType(ipServer, client.downstreamIfindex);
+
         if (!mTetherClients.containsKey(ipServer)) {
             mTetherClients.put(ipServer, new HashMap<Inet4Address, ClientInfo>());
         }
@@ -936,6 +967,10 @@ public class BpfCoordinator {
             mLog.i("Neighbor monitoring started.");
         }
         mServedIpServers.add(ipServer);
+        final InterfaceParams interfaceParams = ipServer.getInterfaceParams();
+        if (interfaceParams != null) {
+            rememberDownstreamType(ipServer, interfaceParams.index);
+        }
     }
 
     /**
@@ -949,6 +984,14 @@ public class BpfCoordinator {
                     + ipServer.interfaceName());
             return;
         }
+        final InterfaceParams interfaceParams = ipServer.getInterfaceParams();
+        if (interfaceParams != null) {
+            // Flush the last counters while the downstream type is still available for the
+            // stable MAC-derived NetworkStats tag, then remove stale BPF keys.
+            updateForwardedStats();
+            clearClientStatsForDownstream(interfaceParams.index);
+            mDownstreamTypes.delete(interfaceParams.index);
+        }
         mServedIpServers.remove(ipServer);
 
         // Stop monitoring and polling when the last IpServer is removed.
@@ -957,6 +1000,42 @@ public class BpfCoordinator {
             stopConntrackMonitoring();
             mIpNeighborMonitor.stop();
             mLog.i("Neighbor monitoring stopped.");
+        }
+    }
+
+    private void rememberDownstreamType(@NonNull final IpServer ipServer, int downstreamIfindex) {
+        if (downstreamIfindex == 0) return;
+        mDownstreamTypes.put(downstreamIfindex, ipServer.interfaceType());
+    }
+
+    private void clearClientStatsForUpstream(int upstreamIfindex) {
+        clearClientStatsKeys(upstreamIfindex, 0 /* downstreamIfindex */);
+        mLastClientAttributedStats.remove(upstreamIfindex);
+        mClientUnclassifiedStats.remove(upstreamIfindex);
+    }
+
+    private void clearClientStatsForDownstream(int downstreamIfindex) {
+        clearClientStatsKeys(0 /* upstreamIfindex */, downstreamIfindex);
+    }
+
+    private void clearClientStatsKeys(int upstreamIfindex, int downstreamIfindex) {
+        final ArrayList<TetherClientStatsKey> keys = new ArrayList<>();
+        try (IBpfMap<TetherClientStatsKey, TetherStatsValue> map =
+                mDeps.getBpfClientStatsMap()) {
+            if (map == null) return;
+            map.forEach((key, value) -> {
+                if ((upstreamIfindex == 0 || key.upstreamIfindex == upstreamIfindex)
+                        && (downstreamIfindex == 0
+                                || key.downstreamIfindex == downstreamIfindex)) {
+                    keys.add(key);
+                }
+            });
+            for (TetherClientStatsKey key : keys) {
+                map.deleteEntry(key);
+                mClientStats.remove(key);
+            }
+        } catch (ErrnoException | IOException e) {
+            mLog.e("Error clearing tethering client stats keys: ", e);
         }
     }
 
@@ -1315,6 +1394,23 @@ public class BpfCoordinator {
             pw.println("<empty>");
         } else {
             dumpStats(pw);
+        }
+        pw.decreaseIndent();
+
+        pw.println("Client accounting:");
+        pw.increaseIndent();
+        pw.println("mismatch count: " + mClientStatsMismatchCount);
+        pw.println("attributed: last poll; unclassified: cumulative pending balance");
+        if (mLastClientAttributedStats.size() == 0) {
+            pw.println("<empty>");
+        } else {
+            for (int i = 0; i < mLastClientAttributedStats.size(); i++) {
+                final int upstreamIfindex = mLastClientAttributedStats.keyAt(i);
+                pw.println(String.format("%d(%s) attributed=%s unclassified=%s",
+                        upstreamIfindex, getIfName(upstreamIfindex),
+                        mLastClientAttributedStats.valueAt(i),
+                        mClientUnclassifiedStats.get(upstreamIfindex)));
+            }
         }
         pw.decreaseIndent();
 
@@ -2293,10 +2389,12 @@ public class BpfCoordinator {
             return;
         }
 
+        final ClientStatsDiff clientStats = readClientStatsDiff();
         final TetherStatsValue statsValue =
                 mBpfCoordinatorShim.tetherOffloadGetAndClearStats(upstreamIfindex);
         if (statsValue == null) {
             Log.wtf(TAG, "Fail to cleanup tether stats for upstream index " + upstreamIfindex);
+            clearClientStatsForUpstream(upstreamIfindex);
             return;
         }
 
@@ -2304,8 +2402,9 @@ public class BpfCoordinator {
         tetherStatsList.put(upstreamIfindex, statsValue);
 
         // Update the last stats delta and delete the local cache for a given upstream.
-        updateQuotaAndStatsFromSnapshot(tetherStatsList);
+        updateQuotaAndStatsFromSnapshot(tetherStatsList, clientStats);
         mStats.remove(upstreamIfindex);
+        clearClientStatsForUpstream(upstreamIfindex);
     }
 
     // TODO: Rename to isAnyIpv6RuleOnUpstream and define an isAnyRuleOnUpstream method that called
@@ -2381,6 +2480,127 @@ public class BpfCoordinator {
                 diff.txBytes, diff.txPackets, 0L /* operations */));
     }
 
+    private static final class ClientStatsEntry {
+        final int upstreamIfindex;
+        @NonNull final String iface;
+        final int tag;
+        @NonNull final ForwardedStats stats;
+
+        ClientStatsEntry(int upstreamIfindex, @NonNull String iface, int tag,
+                @NonNull ForwardedStats stats) {
+            this.upstreamIfindex = upstreamIfindex;
+            this.iface = iface;
+            this.tag = tag;
+            this.stats = stats;
+        }
+    }
+
+    private static final class ClientStatsDiff {
+        @NonNull final ArrayList<ClientStatsEntry> entries = new ArrayList<>();
+        @NonNull final SparseArray<ForwardedStats> totals = new SparseArray<>();
+        @NonNull final HashMap<TetherClientStatsKey, ForwardedStats> currentValues =
+                new HashMap<>();
+
+        void add(@NonNull ClientStatsEntry entry) {
+            entries.add(entry);
+            final ForwardedStats current = totals.get(entry.upstreamIfindex);
+            totals.put(entry.upstreamIfindex,
+                    current == null ? entry.stats : current.add(entry.stats));
+        }
+    }
+
+    @NonNull
+    private ClientStatsDiff readClientStatsDiff() {
+        final ClientStatsDiff result = new ClientStatsDiff();
+        try (IBpfMap<TetherClientStatsKey, TetherStatsValue> map =
+                mDeps.getBpfClientStatsMap()) {
+            if (map == null) {
+                return result;
+            }
+            map.forEach((key, value) -> {
+                final String iface = mInterfaceNames.get(key.upstreamIfindex);
+                final int tetheringType =
+                        mDownstreamTypes.get(key.downstreamIfindex, TETHERING_INVALID);
+                if (iface == null || tetheringType == TETHERING_INVALID) {
+                    return;
+                }
+
+                final ForwardedStats curr = new ForwardedStats(value);
+                final ForwardedStats base = mClientStats.get(key);
+                final ForwardedStats diff = (base != null) ? curr.subtract(base) : curr;
+                // Commit this baseline only after the corresponding upstream snapshot has been
+                // reconciled. Otherwise a transient upstream read failure would lose this delta.
+                result.currentValues.put(key, curr);
+                if (diff.rxBytes == 0 && diff.txBytes == 0
+                        && diff.rxPackets == 0 && diff.txPackets == 0) {
+                    return;
+                }
+
+                final int tag = TetheredClient.makeStatsTag(key.clientMac, tetheringType);
+                result.add(new ClientStatsEntry(key.upstreamIfindex, iface, tag, diff));
+            });
+        } catch (ErrnoException | IOException e) {
+            mLog.e("Error reading tethering client stats map: ", e);
+        }
+        return result;
+    }
+
+    @Nullable
+    private NetworkStats reconcileClientStats(@NonNull ClientStatsDiff clientStats,
+            @NonNull SparseArray<ForwardedStats> upstreamStats) {
+        final Set<Integer> mismatchedUpstreams = new ArraySet<>();
+        mLastClientAttributedStats.clear();
+
+        for (int i = 0; i < upstreamStats.size(); i++) {
+            final int upstreamIfindex = upstreamStats.keyAt(i);
+            // An upstream read can include packets whose client counters are only observed
+            // on the next poll. Reconcile against all still-unattributed upstream traffic,
+            // not just this poll's delta. Never change the upstream totals used for quotas.
+            final ForwardedStats upstream = upstreamStats.valueAt(i).add(
+                    mClientUnclassifiedStats.get(upstreamIfindex, new ForwardedStats()));
+            final ForwardedStats clients = clientStats.totals.get(
+                    upstreamIfindex, new ForwardedStats());
+            final boolean valid = clients.rxBytes <= upstream.rxBytes
+                    && clients.rxPackets <= upstream.rxPackets
+                    && clients.txBytes <= upstream.txBytes
+                    && clients.txPackets <= upstream.txPackets;
+            if (!valid) {
+                mismatchedUpstreams.add(upstreamIfindex);
+                mClientStatsMismatchCount++;
+                mLog.w("Client stats exceed upstream stats for " + getIfName(upstreamIfindex)
+                        + ": clients=" + clients + ", upstream=" + upstream
+                        + "; deferring client attribution until counters reconcile");
+            }
+            final ForwardedStats attributed = valid ? clients : new ForwardedStats();
+            mLastClientAttributedStats.put(upstreamIfindex, attributed);
+            mClientUnclassifiedStats.put(upstreamIfindex, upstream.subtract(attributed));
+        }
+
+        // Advance only baselines whose upstream was present and reconciled. A partial
+        // upstream snapshot (including cleanup of another upstream) must not lose deltas.
+        clientStats.currentValues.forEach((key, value) -> {
+            if (upstreamStats.get(key.upstreamIfindex) != null
+                    && !mismatchedUpstreams.contains(key.upstreamIfindex)) {
+                mClientStats.put(key, value);
+            }
+        });
+
+        NetworkStats stats = new NetworkStats(0L, clientStats.entries.size());
+        boolean hasStats = false;
+        for (ClientStatsEntry entry : clientStats.entries) {
+            if (mismatchedUpstreams.contains(entry.upstreamIfindex)
+                    || upstreamStats.get(entry.upstreamIfindex) == null) {
+                continue;
+            }
+            stats = stats.addEntry(new Entry(entry.iface, UID_TETHERING, SET_DEFAULT, entry.tag,
+                    METERED_NO, ROAMING_NO, DEFAULT_NETWORK_NO, entry.stats.rxBytes,
+                    entry.stats.rxPackets, entry.stats.txBytes, entry.stats.txPackets,
+                    0L /* operations */));
+            hasStats = true;
+        }
+        return hasStats ? stats : null;
+    }
+
     private void updateAlertQuota(long newQuota) {
         if (newQuota < QUOTA_UNLIMITED) {
             throw new IllegalArgumentException("invalid quota value " + newQuota);
@@ -2395,8 +2615,10 @@ public class BpfCoordinator {
     }
 
     private void updateQuotaAndStatsFromSnapshot(
-            @NonNull final SparseArray<TetherStatsValue> tetherStatsList) {
+            @NonNull final SparseArray<TetherStatsValue> tetherStatsList,
+            @NonNull final ClientStatsDiff clientStats) {
         long usedAlertQuota = 0;
+        final SparseArray<ForwardedStats> upstreamDiffs = new SparseArray<>();
         for (int i = 0; i < tetherStatsList.size(); i++) {
             final Integer ifIndex = tetherStatsList.keyAt(i);
             final TetherStatsValue tetherStats = tetherStatsList.valueAt(i);
@@ -2404,6 +2626,7 @@ public class BpfCoordinator {
             final ForwardedStats base = mStats.get(ifIndex);
             final ForwardedStats diff = (base != null) ? curr.subtract(base) : curr;
             usedAlertQuota += diff.rxBytes + diff.txBytes;
+            upstreamDiffs.put(ifIndex, diff);
 
             // Update the local cache for counting tether stats delta.
             mStats.put(ifIndex, curr);
@@ -2421,6 +2644,14 @@ public class BpfCoordinator {
                 }
             }
         }
+        final NetworkStats clientUidStats = reconcileClientStats(clientStats, upstreamDiffs);
+        if (mStatsProvider != null && clientUidStats != null) {
+            try {
+                mStatsProvider.accumulateDiff(new NetworkStats(0L, 0), clientUidStats);
+            } catch (ArrayIndexOutOfBoundsException e) {
+                Log.wtf(TAG, "Fail to update tethering client stats delta: ", e);
+            }
+        }
 
         if (mRemainingAlertQuota > 0 && usedAlertQuota > 0) {
             // Trim to zero if overshoot.
@@ -2432,6 +2663,11 @@ public class BpfCoordinator {
     }
 
     private void updateForwardedStats() {
+        // Read client counters first. The packet programs update the upstream counter before the
+        // client counter, so the following upstream snapshot is guaranteed to be at least as new
+        // for packets racing with this poll. Their deltas can still span different polls,
+        // so reconciliation must carry forward the unclassified upstream balance.
+        final ClientStatsDiff clientStats = readClientStatsDiff();
         final SparseArray<TetherStatsValue> tetherStatsList =
                 mBpfCoordinatorShim.tetherOffloadGetStats();
 
@@ -2440,7 +2676,7 @@ public class BpfCoordinator {
             return;
         }
 
-        updateQuotaAndStatsFromSnapshot(tetherStatsList);
+        updateQuotaAndStatsFromSnapshot(tetherStatsList, clientStats);
     }
 
     @VisibleForTesting

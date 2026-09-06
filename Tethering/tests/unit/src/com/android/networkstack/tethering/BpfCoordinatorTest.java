@@ -25,6 +25,7 @@ import static android.net.NetworkStats.SET_DEFAULT;
 import static android.net.NetworkStats.TAG_NONE;
 import static android.net.NetworkStats.UID_ALL;
 import static android.net.NetworkStats.UID_TETHERING;
+import static android.net.TetheringManager.TETHERING_WIFI;
 import static android.net.netstats.provider.NetworkStatsProvider.QUOTA_UNLIMITED;
 import static android.system.OsConstants.ETH_P_IP;
 import static android.system.OsConstants.ETH_P_IPV6;
@@ -98,6 +99,7 @@ import android.net.MacAddress;
 import android.net.Network;
 import android.net.NetworkCapabilities;
 import android.net.NetworkStats;
+import android.net.TetheredClient;
 import android.net.TetherOffloadRuleParcel;
 import android.net.TetherStatsParcel;
 import android.net.ip.IpServer;
@@ -124,6 +126,7 @@ import com.android.net.module.util.Struct.S32;
 import com.android.net.module.util.Struct.S64;
 import com.android.net.module.util.bpf.Tether4Key;
 import com.android.net.module.util.bpf.Tether4Value;
+import com.android.net.module.util.bpf.TetherClientStatsKey;
 import com.android.net.module.util.bpf.TetherStatsValue;
 import com.android.net.module.util.ip.ConntrackMonitor;
 import com.android.net.module.util.ip.ConntrackMonitor.ConntrackEventConsumer;
@@ -481,6 +484,8 @@ public class BpfCoordinatorTest {
             spy(new TestBpfMap<>(TetherUpstream6Key.class, Tether6Value.class));
     private final IBpfMap<S32, TetherStatsValue> mBpfStatsMap =
             spy(new TestBpfMap<>(S32.class, TetherStatsValue.class));
+    private final IBpfMap<TetherClientStatsKey, TetherStatsValue> mBpfClientStatsMap =
+            spy(new TestBpfMap<>(TetherClientStatsKey.class, TetherStatsValue.class));
     private final IBpfMap<S32, S64> mBpfLimitMap =
             spy(new TestBpfMap<>(S32.class, S64.class));
     private final IBpfMap<S32, S32> mBpfDevMap =
@@ -555,6 +560,12 @@ public class BpfCoordinatorTest {
                     @Nullable
                     public IBpfMap<S32, TetherStatsValue> getBpfStatsMap() {
                         return mBpfStatsMap;
+                    }
+
+                    @Nullable
+                    public IBpfMap<TetherClientStatsKey, TetherStatsValue>
+                            getBpfClientStatsMap() {
+                        return mBpfClientStatsMap;
                     }
 
                     @Nullable
@@ -663,6 +674,15 @@ public class BpfCoordinatorTest {
     }
 
     @NonNull
+    private static NetworkStats.Entry buildTestClientEntry(@NonNull String iface,
+            @NonNull MacAddress macAddress, long rxBytes, long rxPackets, long txBytes,
+            long txPackets) {
+        return new NetworkStats.Entry(iface, UID_TETHERING, SET_DEFAULT,
+                TetheredClient.makeStatsTag(macAddress, TETHERING_WIFI), METERED_NO, ROAMING_NO,
+                DEFAULT_NETWORK_NO, rxBytes, rxPackets, txBytes, txPackets, 0L);
+    }
+
+    @NonNull
     private static TetherStatsParcel buildTestTetherStatsParcel(@NonNull Integer ifIndex,
             long rxBytes, long rxPackets, long txBytes, long txPackets) {
         final TetherStatsParcel parcel = new TetherStatsParcel();
@@ -680,6 +700,12 @@ public class BpfCoordinatorTest {
         final TetherStatsValue value = new TetherStatsValue(stats.rxPackets, stats.rxBytes,
                 0L /* rxErrors */, stats.txPackets, stats.txBytes, 0L /* txErrors */);
         mBpfStatsMap.updateEntry(key, value);
+    }
+
+    private void updateClientStatsEntry(@NonNull TetherClientStatsKey key, long rxBytes,
+            long rxPackets, long txBytes, long txPackets) throws Exception {
+        mBpfClientStatsMap.updateEntry(key, new TetherStatsValue(rxPackets, rxBytes,
+                0L /* rxErrors */, txPackets, txBytes, 0L /* txErrors */));
     }
 
     private void updateStatsEntry(@NonNull TetherStatsParcel stats) throws Exception {
@@ -1051,6 +1077,169 @@ public class BpfCoordinatorTest {
     @Test
     public void testTetherOffloadGetStatsAtLeastSdkS() throws Exception {
         checkTetherOffloadGetStats(true /* S+ */);
+    }
+
+    @Test
+    public void testTetherClientStats_reconciledWithUpstreamByDirection() throws Exception {
+        setupFunctioningNetdInterface();
+        final BpfCoordinator coordinator = makeBpfCoordinator();
+        final int upstreamIfindex = 100;
+        final String upstreamIface = "rmnet_data0";
+        coordinator.maybeAddUpstreamToLookupTable(upstreamIfindex, upstreamIface);
+
+        updateClientStatsEntry(
+                new TetherClientStatsKey(upstreamIfindex, DOWNSTREAM_IFINDEX, MAC_A),
+                400, 40, 700, 70);
+        updateClientStatsEntry(
+                new TetherClientStatsKey(upstreamIfindex, DOWNSTREAM_IFINDEX, MAC_B),
+                200, 20, 500, 50);
+        updateStatsEntriesAndWaitForUpdate(new TetherStatsParcel[] {
+                buildTestTetherStatsParcel(upstreamIfindex, 1000, 100, 2000, 200)});
+
+        final NetworkStats expectedIfaceStats = new NetworkStats(0L, 1)
+                .addEntry(buildTestEntry(
+                        STATS_PER_IFACE, upstreamIface, 1000, 100, 2000, 200));
+        final NetworkStats expectedUidStats = new NetworkStats(0L, 3)
+                .addEntry(buildTestEntry(
+                        STATS_PER_UID, upstreamIface, 1000, 100, 2000, 200))
+                .addEntry(buildTestClientEntry(upstreamIface, MAC_A, 400, 40, 700, 70))
+                .addEntry(buildTestClientEntry(upstreamIface, MAC_B, 200, 20, 500, 50));
+
+        mTetherStatsProvider.pushTetherStats();
+        mTetherStatsProviderCb.expectNotifyStatsUpdated(expectedIfaceStats, expectedUidStats);
+    }
+
+    @Test
+    public void testTetherClientStats_exceedUpstream_reportAsUnclassified() throws Exception {
+        setupFunctioningNetdInterface();
+        final BpfCoordinator coordinator = makeBpfCoordinator();
+        final int upstreamIfindex = 100;
+        final String upstreamIface = "rmnet_data0";
+        coordinator.maybeAddUpstreamToLookupTable(upstreamIfindex, upstreamIface);
+
+        updateClientStatsEntry(
+                new TetherClientStatsKey(upstreamIfindex, DOWNSTREAM_IFINDEX, MAC_A),
+                1001, 101, 700, 70);
+        updateStatsEntriesAndWaitForUpdate(new TetherStatsParcel[] {
+                buildTestTetherStatsParcel(upstreamIfindex, 1000, 100, 2000, 200)});
+
+        final NetworkStats expectedIfaceStats = new NetworkStats(0L, 1)
+                .addEntry(buildTestEntry(
+                        STATS_PER_IFACE, upstreamIface, 1000, 100, 2000, 200));
+        final NetworkStats expectedUidStats = new NetworkStats(0L, 1)
+                .addEntry(buildTestEntry(
+                        STATS_PER_UID, upstreamIface, 1000, 100, 2000, 200));
+
+        mTetherStatsProvider.pushTetherStats();
+        mTetherStatsProviderCb.expectNotifyStatsUpdated(expectedIfaceStats, expectedUidStats);
+
+        final StringWriter writer = new StringWriter();
+        coordinator.dump(new IndentingPrintWriter(writer, " "));
+        assertTrue(writer.toString().contains("mismatch count: 1"));
+        assertTrue(writer.toString().contains("unclassified=ForwardedStats(rxb: 1000"));
+    }
+
+    @Test
+    public void testTetherClientStats_packetCrossesPollBoundary() throws Exception {
+        setupFunctioningNetdInterface();
+        final BpfCoordinator coordinator = makeBpfCoordinator();
+        final int upstreamIfindex = 100;
+        final String upstreamIface = "rmnet_data0";
+        coordinator.maybeAddUpstreamToLookupTable(upstreamIfindex, upstreamIface);
+        final TetherClientStatsKey key =
+                new TetherClientStatsKey(upstreamIfindex, DOWNSTREAM_IFINDEX, MAC_A);
+
+        // One 52-byte packet is visible in the upstream snapshot but not yet in the client
+        // snapshot. It must still be attributed when the client catches up on the next poll.
+        updateClientStatsEntry(key, 400, 4, 700, 7);
+        updateStatsEntriesAndWaitForUpdate(new TetherStatsParcel[] {
+                buildTestTetherStatsParcel(upstreamIfindex, 400, 4, 752, 8)});
+        updateClientStatsEntry(key, 400, 4, 752, 8);
+        updateStatsEntriesAndWaitForUpdate(new TetherStatsParcel[] {
+                buildTestTetherStatsParcel(upstreamIfindex, 400, 4, 752, 8)});
+        // A further unchanged poll must not report the packet twice.
+        updateStatsEntriesAndWaitForUpdate(new TetherStatsParcel[] {
+                buildTestTetherStatsParcel(upstreamIfindex, 400, 4, 752, 8)});
+
+        mTetherStatsProvider.pushTetherStats();
+        mTetherStatsProviderCb.expectNotifyStatsUpdated(
+                new NetworkStats(0L, 1).addEntry(buildTestEntry(
+                        STATS_PER_IFACE, upstreamIface, 400, 4, 752, 8)),
+                new NetworkStats(0L, 2)
+                        .addEntry(buildTestEntry(
+                                STATS_PER_UID, upstreamIface, 400, 4, 752, 8))
+                        .addEntry(buildTestClientEntry(upstreamIface, MAC_A, 400, 4, 752, 8)));
+        final StringWriter writer = new StringWriter();
+        coordinator.dump(new IndentingPrintWriter(writer, " "));
+        assertTrue(writer.toString().contains("mismatch count: 0"));
+        assertTrue(writer.toString().contains(
+                "unclassified=ForwardedStats(rxb: 0, rxp: 0, txb: 0, txp: 0)"));
+    }
+
+    @Test
+    public void testTetherClientStats_deferredDeltaRetried() throws Exception {
+        setupFunctioningNetdInterface();
+        final BpfCoordinator coordinator = makeBpfCoordinator();
+        final int upstreamIfindex = 100;
+        final String upstreamIface = "rmnet_data0";
+        coordinator.maybeAddUpstreamToLookupTable(upstreamIfindex, upstreamIface);
+        final TetherClientStatsKey key =
+                new TetherClientStatsKey(upstreamIfindex, DOWNSTREAM_IFINDEX, MAC_A);
+        updateClientStatsEntry(key, 1001, 101, 700, 70);
+        updateStatsEntriesAndWaitForUpdate(new TetherStatsParcel[] {
+                buildTestTetherStatsParcel(upstreamIfindex, 1000, 100, 700, 70)});
+        updateStatsEntriesAndWaitForUpdate(new TetherStatsParcel[] {
+                buildTestTetherStatsParcel(upstreamIfindex, 1001, 101, 700, 70)});
+        updateStatsEntriesAndWaitForUpdate(new TetherStatsParcel[] {
+                buildTestTetherStatsParcel(upstreamIfindex, 1001, 101, 700, 70)});
+
+        mTetherStatsProvider.pushTetherStats();
+        mTetherStatsProviderCb.expectNotifyStatsUpdated(
+                new NetworkStats(0L, 1).addEntry(buildTestEntry(
+                        STATS_PER_IFACE, upstreamIface, 1001, 101, 700, 70)),
+                new NetworkStats(0L, 2)
+                        .addEntry(buildTestEntry(
+                                STATS_PER_UID, upstreamIface, 1001, 101, 700, 70))
+                        .addEntry(buildTestClientEntry(upstreamIface, MAC_A, 1001, 101, 700, 70)));
+    }
+
+    @Test
+    public void testTetherClientStats_missingUpstreamDoesNotAdvanceBaseline() throws Exception {
+        setupFunctioningNetdInterface();
+        final BpfCoordinator coordinator = makeBpfCoordinator();
+        final int upstreamIfindex = 100;
+        final String upstreamIface = "rmnet_data0";
+        coordinator.maybeAddUpstreamToLookupTable(upstreamIfindex, upstreamIface);
+        updateClientStatsEntry(
+                new TetherClientStatsKey(upstreamIfindex, DOWNSTREAM_IFINDEX, MAC_A),
+                400, 4, 700, 7);
+        updateStatsEntriesAndWaitForUpdate(new TetherStatsParcel[0]);
+        updateStatsEntriesAndWaitForUpdate(new TetherStatsParcel[] {
+                buildTestTetherStatsParcel(upstreamIfindex, 400, 4, 700, 7)});
+
+        mTetherStatsProvider.pushTetherStats();
+        mTetherStatsProviderCb.expectNotifyStatsUpdated(
+                new NetworkStats(0L, 1).addEntry(buildTestEntry(
+                        STATS_PER_IFACE, upstreamIface, 400, 4, 700, 7)),
+                new NetworkStats(0L, 2)
+                        .addEntry(buildTestEntry(STATS_PER_UID, upstreamIface, 400, 4, 700, 7))
+                        .addEntry(buildTestClientEntry(upstreamIface, MAC_A, 400, 4, 700, 7)));
+    }
+
+    @Test
+    public void testRemoveIpServer_clearsClientStatsKeys() throws Exception {
+        setupFunctioningNetdInterface();
+        final BpfCoordinator coordinator = makeBpfCoordinator();
+        final int upstreamIfindex = 100;
+        coordinator.maybeAddUpstreamToLookupTable(upstreamIfindex, "rmnet_data0");
+        final TetherClientStatsKey key =
+                new TetherClientStatsKey(upstreamIfindex, DOWNSTREAM_IFINDEX, MAC_A);
+        updateClientStatsEntry(key, 400, 40, 700, 70);
+        updateStatsEntry(buildTestTetherStatsParcel(upstreamIfindex, 1000, 100, 2000, 200));
+
+        coordinator.removeIpServer(mIpServer);
+
+        assertNull(mBpfClientStatsMap.getValue(key));
     }
 
     @Test
