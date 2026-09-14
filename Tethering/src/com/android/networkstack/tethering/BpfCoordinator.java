@@ -1209,12 +1209,11 @@ public class BpfCoordinator {
 
         // The rules should be paired on upstream and downstream map because they are added by
         // conntrack events which have bidirectional information.
-        // TODO: Consider figuring out a way to fix. Probably delete all rules to fallback.
+        // Still remove every matching rule if an earlier partial insertion left an orphan.
         if (deleteUpstreamRuleKeys.size() != deleteDownstreamRuleKeys.size()) {
             Log.wtf(TAG, "The deleting rule numbers are different on upstream4 and downstream4 ("
                     + "upstream: " + deleteUpstreamRuleKeys.size() + ", "
                     + "downstream: " + deleteDownstreamRuleKeys.size() + ").");
-            return;
         }
 
         // Delete the rules which are related with the given client.
@@ -2357,9 +2356,11 @@ public class BpfCoordinator {
             final boolean addedDownstream = mBpfCoordinatorShim.tetherOffloadRuleAdd(
                     DOWNSTREAM, downstream4Key, downstream4Value);
             if (addedUpstream != addedDownstream) {
-                Log.wtf(TAG, "The bidirectional rules should be added concurrently ("
-                        + "upstream: " + addedUpstream
-                        + ", downstream: " + addedDownstream + ")");
+                // A full map can reject one direction. Remove both halves so this flow
+                // consistently falls back to normal forwarding and does not strand a slot.
+                mBpfCoordinatorShim.tetherOffloadRuleRemove(UPSTREAM, upstream4Key);
+                mBpfCoordinatorShim.tetherOffloadRuleRemove(DOWNSTREAM, downstream4Key);
+                maybeClearLimit(upstreamIndex);
                 return;
             }
         }
@@ -2880,7 +2881,7 @@ public class BpfCoordinator {
 
     // Update CTA_TUPLE_ORIG timeout for a given conntrack entry. Note that there will also be
     // coming a conntrack event to notify updated timeout.
-    private void updateConntrackTimeout(byte proto, Inet4Address src4, short srcPort,
+    private boolean updateConntrackTimeout(byte proto, Inet4Address src4, short srcPort,
             Inet4Address dst4, short dstPort) {
         if (src4 == null || dst4 == null) {
             mLog.e("Either source or destination IPv4 address is invalid ("
@@ -2889,7 +2890,7 @@ public class BpfCoordinator {
                     + "srcPort: " + Short.toUnsignedInt(srcPort) + ", "
                     + "dst4: " + dst4 + ", "
                     + "dstPort: " + Short.toUnsignedInt(dstPort) + ")");
-            return;
+            return true;
         }
 
         // TODO: consider acquiring the timeout setting from nf_conntrack_* variables.
@@ -2903,6 +2904,7 @@ public class BpfCoordinator {
                 proto, src4, (int) srcPort, dst4, (int) dstPort, timeoutSec);
         try {
             NetlinkUtils.sendOneShotKernelMessage(OsConstants.NETLINK_NETFILTER, msg);
+            return true;
         } catch (ErrnoException e) {
             // Lower the log level for the entry not existing. The conntrack entry may have been
             // deleted and not handled by the conntrack event monitor yet. In other words, the
@@ -2919,9 +2921,14 @@ public class BpfCoordinator {
                     + "msg: " + NetlinkConstants.hexify(msg) + ", "
                     + "e: " + e;
             if (OsConstants.ENOENT == e.errno) {
-                mLog.w(errMsg);
+                // The conntrack event can race this periodic refresh. The entry is already
+                // gone, so the corresponding BPF rule is stale and must be removed to prevent
+                // the offload map from filling with orphaned entries.
+                mLog.v(errMsg);
+                return false;
             } else {
                 mLog.e(errMsg);
+                return true;
             }
         }
     }
@@ -2934,8 +2941,10 @@ public class BpfCoordinator {
         // both directions for TCP.
         mBpfCoordinatorShim.tetherOffloadRuleForEach(UPSTREAM, (k, v) -> {
             if ((now - v.lastUsed) / 1_000_000 < CONNTRACK_TIMEOUT_UPDATE_INTERVAL_MS) {
-                updateConntrackTimeout((byte) k.l4proto, k.src4, (short) k.srcPort, k.dst4,
-                        (short) k.dstPort);
+                if (!updateConntrackTimeout((byte) k.l4proto, k.src4, (short) k.srcPort, k.dst4,
+                        (short) k.dstPort)) {
+                    mBpfCoordinatorShim.tetherOffloadRuleRemove(UPSTREAM, k);
+                }
             }
         });
 
@@ -2944,8 +2953,10 @@ public class BpfCoordinator {
         // which is opposite direction for downstream map value.
         mBpfCoordinatorShim.tetherOffloadRuleForEach(DOWNSTREAM, (k, v) -> {
             if ((now - v.lastUsed) / 1_000_000 < CONNTRACK_TIMEOUT_UPDATE_INTERVAL_MS) {
-                updateConntrackTimeout((byte) k.l4proto, (Inet4Address) v.dst46, (short) v.dstPort,
-                        (Inet4Address) v.src46, (short) v.srcPort);
+                if (!updateConntrackTimeout((byte) k.l4proto, (Inet4Address) v.dst46,
+                        (short) v.dstPort, (Inet4Address) v.src46, (short) v.srcPort)) {
+                    mBpfCoordinatorShim.tetherOffloadRuleRemove(DOWNSTREAM, k);
+                }
             }
         });
     }

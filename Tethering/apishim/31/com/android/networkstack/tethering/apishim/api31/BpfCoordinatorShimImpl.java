@@ -122,7 +122,14 @@ public class BpfCoordinatorShimImpl
     private int mLastMaxConnectionCount = 0;
     private int mCurrentConnectionCount = 0;
 
+    private static final long MAP_FULL_RETRY_NS = 5_000_000_000L;
+    private final Dependencies mDeps;
+    private final long[] mMapRetryAfter = new long[2];
+    private final long[] mMapFullFailures = new long[2];
+    private final long[] mMapSkippedAdds = new long[2];
+
     public BpfCoordinatorShimImpl(@NonNull final Dependencies deps) {
+        mDeps = deps;
         mLog = deps.getSharedLog().forSubComponent(TAG);
 
         mBpfDownstream4Map = deps.getBpfDownstream4Map();
@@ -359,6 +366,11 @@ public class BpfCoordinatorShimImpl
     @Override
     public boolean tetherOffloadRuleAdd(boolean downstream, @NonNull Tether4Key key,
             @NonNull Tether4Value value) {
+        final int direction = downstream ? 1 : 0;
+        if (mDeps.elapsedRealtimeNanos() < mMapRetryAfter[direction]) {
+            mMapSkippedAdds[direction]++;
+            return false;
+        }
         try {
             if (downstream) {
                 mBpfDownstream4Map.insertEntry(key, value);
@@ -377,7 +389,18 @@ public class BpfCoordinatorShimImpl
                 mBpfUpstream4Map.insertEntry(key, value);
             }
         } catch (ErrnoException e) {
-            mLog.e("Could not insert entry (" + key + ", " + value + "): " + e);
+            if (e.errno == OsConstants.E2BIG) {
+                mMapFullFailures[direction]++;
+                mMapRetryAfter[direction] = mDeps.elapsedRealtimeNanos() + MAP_FULL_RETRY_NS;
+                // A full map is a recoverable condition: the caller falls back to software
+                // forwarding and retries after stale entries are removed. Keep this diagnostic
+                // out of the warning stream because high connection churn can make it frequent.
+                mLog.v((downstream ? "Downstream" : "Upstream")
+                        + " IPv4 offload map full; retrying after deletion or in 5 seconds"
+                        + "; failures=" + mMapFullFailures[direction]);
+            } else {
+                mLog.e("Could not insert entry (" + key + ", " + value + "): " + e);
+            }
             return false;
         } catch (IllegalStateException e) {
             // Silent if the rule already exists. Note that the errno EEXIST was rethrown as
@@ -392,6 +415,7 @@ public class BpfCoordinatorShimImpl
         try {
             if (downstream) {
                 if (!mBpfDownstream4Map.deleteEntry(key)) return false;  // Rule did not exist
+                mMapRetryAfter[1] = 0;
 
                 // Decrease the rule count while a deleting rule is not using a given upstream
                 // interface anymore.
@@ -414,6 +438,7 @@ public class BpfCoordinatorShimImpl
                 }
             } else {
                 if (!mBpfUpstream4Map.deleteEntry(key)) return false;  // Rule did not exist
+                mMapRetryAfter[0] = 0;
             }
         } catch (ErrnoException e) {
             mLog.e("Could not delete entry (key: " + key + ")", e);
@@ -490,6 +515,27 @@ public class BpfCoordinatorShimImpl
         return name + "{" + (m != null ? "OK" : "ERROR") + "}";
     }
 
+    private String ipv4MapStatus(boolean downstream) {
+        final int direction = downstream ? 1 : 0;
+        final IBpfMap<Tether4Key, Tether4Value> map =
+                downstream ? mBpfDownstream4Map : mBpfUpstream4Map;
+        final int[] count = {0};
+        String entries = "unknown";
+        if (map != null) {
+            try {
+                map.forEach((key, value) -> count[0]++);
+                entries = Integer.toString(count[0]);
+            } catch (ErrnoException e) {
+                // Diagnostics must not hide the rest of the dump if a map cannot be read.
+            }
+        }
+        return (downstream ? "downstream4" : "upstream4") + "{entries=" + entries
+                + ", fullFailures=" + mMapFullFailures[direction]
+                + ", skippedAdds=" + mMapSkippedAdds[direction]
+                + ", retryPending=" + (mDeps.elapsedRealtimeNanos() < mMapRetryAfter[direction])
+                + "}";
+    }
+
     @Override
     public String toString() {
         return String.join(", ", new String[]{
@@ -500,6 +546,8 @@ public class BpfCoordinatorShimImpl
             mapStatus(mBpfStatsMap, "mBpfStatsMap"),
             mapStatus(mBpfLimitMap, "mBpfLimitMap"),
             mapStatus(mBpfDevMap, "mBpfDevMap"),
+            ipv4MapStatus(false),
+            ipv4MapStatus(true),
             "mCurrentConnectionCount=" + mCurrentConnectionCount,
             "mLastMaxConnectionCount=" + mLastMaxConnectionCount
         });
