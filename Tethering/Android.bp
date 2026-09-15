@@ -82,6 +82,7 @@ java_defaults {
         "android.hidl.manager-V1.2-java",
         "net-utils-connectivity-apks",
         "netd-client",
+        "oemnetd_aidl_tethering",
         "tetheringstatsprotos",
     ],
     defaults: ["TetheringExternalLibs"],

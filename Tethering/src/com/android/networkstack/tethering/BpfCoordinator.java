@@ -42,6 +42,7 @@ import static com.android.networkstack.tethering.util.TetheringUtils.getTetherin
 import android.app.usage.NetworkStatsManager;
 import android.content.Context;
 import android.net.INetd;
+import android.os.RemoteException;
 import android.net.IpPrefix;
 import android.net.LinkProperties;
 import android.net.MacAddress;
@@ -93,6 +94,8 @@ import com.android.net.module.util.netlink.NetlinkUtils;
 import com.android.networkstack.tethering.apishim.common.BpfCoordinatorShim;
 import com.android.networkstack.tethering.util.TetheringUtils.ForwardedStats;
 import com.android.server.ConnectivityStatsLog;
+import com.android.internal.net.IOemNetd;
+import com.android.internal.net.TetherClientStatsParcel;
 
 import java.io.IOException;
 import java.net.Inet4Address;
@@ -189,6 +192,16 @@ public class BpfCoordinator {
     private final Handler mHandler;
     @NonNull
     private final INetd mNetd;
+    @Nullable private IOemNetd mOemNetd;
+    private boolean mClientAccountingEnabled;
+    private final HashMap<String, ForwardedStats> mSoftwareClientBaselines = new HashMap<>();
+    private long[] mAcknowledgedRetiredSoftwareCounters = new long[0];
+    private long mSoftwareStatsReadFailures;
+    private long mSoftwareStatsReads;
+    @Nullable private String mSoftwareUpstream;
+    @Nullable private String mSoftwareIpv4Upstream;
+    private final HashMap<IpServer, HashMap<Inet6Address, MacAddress>> mSoftwareIpv6Clients =
+            new HashMap<>();
     @NonNull
     private final SharedLog mLog;
     @NonNull
@@ -361,6 +374,11 @@ public class BpfCoordinator {
 
         /** Get netd. */
         @NonNull public abstract INetd getNetd();
+
+        @Nullable
+        public IOemNetd getOemNetd() throws RemoteException {
+            return IOemNetd.Stub.asInterface(getNetd().getOemNetd());
+        }
 
         /** Get network stats manager. */
         @NonNull public abstract NetworkStatsManager getNetworkStatsManager();
@@ -550,6 +568,14 @@ public class BpfCoordinator {
         mHandler = mDeps.getHandler();
         mNetd = mDeps.getNetd();
         mLog = mDeps.getSharedLog().forSubComponent(TAG);
+        IOemNetd oemNetd = null;
+        try {
+            oemNetd = mDeps.getOemNetd();
+        } catch (RemoteException e) {
+            mLog.w("OEM netd client accounting unavailable: " + e);
+        }
+        mOemNetd = oemNetd;
+        mClientAccountingEnabled = oemNetd != null;
         mIsBpfEnabled = isBpfEnabled();
 
         // The conntrack consummer needs to be initialized in BpfCoordinator constructor because it
@@ -591,6 +617,7 @@ public class BpfCoordinator {
      */
     private void startStatsAndConntrackPolling() {
         schedulePollingStats();
+        if (!isUsingBpf()) return;
         scheduleConntrackTimeoutUpdate();
         if (mSupportActiveSessionsMetrics) {
             scheduleConntrackMetricsSampling();
@@ -640,6 +667,13 @@ public class BpfCoordinator {
      */
     public boolean isUsingBpfOffload() {
         return isUsingBpf();
+    }
+
+    /** Hardware offload bypasses both per-client accounting paths. */
+    public boolean isClientAccountingAvailable() {
+        // Keep software client monitoring and the hardware-offload exclusion through a
+        // temporary Binder disconnection, while readNetdClientStats reconnects.
+        return mClientAccountingEnabled;
     }
 
     // This is identical to isUsingBpfOffload above but is only used internally.
@@ -764,6 +798,7 @@ public class BpfCoordinator {
                 mIpv6DownstreamRules.computeIfAbsent(ipServer,
                         k -> new LinkedHashMap<Inet6Address, Ipv6DownstreamRule>());
         rules.put(rule.address, rule);
+        readNetdClientStats();
     }
 
     /**
@@ -787,6 +822,7 @@ public class BpfCoordinator {
         if (rules.isEmpty()) {
             mIpv6DownstreamRules.remove(ipServer);
         }
+        readNetdClientStats();
     }
 
     /**
@@ -804,6 +840,7 @@ public class BpfCoordinator {
             if (rule.upstreamIfindex == NO_UPSTREAM) continue;
             mBpfCoordinatorShim.removeIpv6DownstreamRule(rule);
         }
+        readNetdClientStats();
         return removedRules;
     }
 
@@ -894,7 +931,7 @@ public class BpfCoordinator {
      */
     public void tetherOffloadClientAdd(@NonNull final IpServer ipServer,
             @NonNull final ClientInfo client) {
-        if (!isUsingBpf()) return;
+        if (!isUsingBpf() && !isClientAccountingAvailable()) return;
 
         rememberDownstreamType(ipServer, client.downstreamIfindex);
 
@@ -904,6 +941,7 @@ public class BpfCoordinator {
 
         HashMap<Inet4Address, ClientInfo> clients = mTetherClients.get(ipServer);
         clients.put(client.clientAddress, client);
+        readNetdClientStats();
     }
 
     /**
@@ -912,7 +950,7 @@ public class BpfCoordinator {
      */
     public void tetherOffloadClientRemove(@NonNull final IpServer ipServer,
             @NonNull final ClientInfo client) {
-        if (!isUsingBpf()) return;
+        if (!isUsingBpf() && !isClientAccountingAvailable()) return;
 
         // No clients on the downstream, return early.
         HashMap<Inet4Address, ClientInfo> clients = mTetherClients.get(ipServer);
@@ -923,12 +961,13 @@ public class BpfCoordinator {
 
         // Remove the client's rules. Removing the client implies that its rules are not used
         // anymore.
-        tetherOffloadRuleClear(client);
+        if (isUsingBpf()) tetherOffloadRuleClear(client);
 
         // Remove the downstream entry if it has no more client.
         if (clients.isEmpty()) {
             mTetherClients.remove(ipServer);
         }
+        readNetdClientStats();
     }
 
     /**
@@ -936,7 +975,7 @@ public class BpfCoordinator {
      * Note that this can be only called on handler thread.
      */
     public void tetherOffloadClientClear(@NonNull final IpServer ipServer) {
-        if (!isUsingBpf()) return;
+        if (!isUsingBpf() && !isClientAccountingAvailable()) return;
 
         final HashMap<Inet4Address, ClientInfo> clients = mTetherClients.get(ipServer);
         if (clients == null) return;
@@ -952,7 +991,7 @@ public class BpfCoordinator {
      * Note that this can be only called on handler thread.
      */
     public void addIpServer(@NonNull final IpServer ipServer) {
-        if (!isUsingBpf()) return;
+        if (!isUsingBpf() && !isClientAccountingAvailable()) return;
         if (mServedIpServers.contains(ipServer)) {
             Log.wtf(TAG, "The same downstream " + ipServer.interfaceName()
                     + " should not add twice.");
@@ -962,7 +1001,7 @@ public class BpfCoordinator {
         // Start monitoring and polling when the first IpServer is added.
         if (mServedIpServers.isEmpty()) {
             startStatsAndConntrackPolling();
-            startConntrackMonitoring();
+            if (isUsingBpf()) startConntrackMonitoring();
             mIpNeighborMonitor.start();
             mLog.i("Neighbor monitoring started.");
         }
@@ -978,18 +1017,21 @@ public class BpfCoordinator {
      * Note that this can be only called on handler thread.
      */
     public void removeIpServer(@NonNull final IpServer ipServer) {
-        if (!isUsingBpf()) return;
+        // A Binder disconnect must not prevent unregistering a previously served interface.
         if (!mServedIpServers.contains(ipServer)) {
             mLog.e("Ignore removing because IpServer has never started for "
                     + ipServer.interfaceName());
             return;
         }
+        mTetherClients.remove(ipServer);
+        mSoftwareIpv6Clients.remove(ipServer);
+        readNetdClientStats();
         final InterfaceParams interfaceParams = ipServer.getInterfaceParams();
         if (interfaceParams != null) {
             // Flush the last counters while the downstream type is still available for the
             // stable MAC-derived NetworkStats tag, then remove stale BPF keys.
             updateForwardedStats();
-            clearClientStatsForDownstream(interfaceParams.index);
+            if (isUsingBpf()) clearClientStatsForDownstream(interfaceParams.index);
             mDownstreamTypes.delete(interfaceParams.index);
         }
         mServedIpServers.remove(ipServer);
@@ -1125,6 +1167,15 @@ public class BpfCoordinator {
         if (interfaceParams != null
                 && interfaceParams.index == e.ifindex
                 && interfaceParams.hasMacAddress) {
+            if (e.ip instanceof Inet6Address && !e.ip.isLinkLocalAddress()
+                    && !e.ip.isMulticastAddress() && !e.ip.isLoopbackAddress()
+                    && !e.ip.isAnyLocalAddress()) {
+                final HashMap<Inet6Address, MacAddress> clients = mSoftwareIpv6Clients
+                        .computeIfAbsent(ipServer, key -> new HashMap<>());
+                if (e.isValid()) clients.put((Inet6Address) e.ip, e.macAddr);
+                else clients.remove(e.ip);
+                readNetdClientStats();
+            }
             addOrRemoveIpv6Downstream(ipServer, e);
             updateClientInfoIpv4(ipServer, e);
         }
@@ -1240,6 +1291,18 @@ public class BpfCoordinator {
      * Note that this can be only called on handler thread.
      */
     public void updateUpstreamNetworkState(UpstreamNetworkState ns) {
+        mSoftwareUpstream = ns == null || ns.linkProperties == null ? null
+                : ns.linkProperties.getInterfaceName();
+        mSoftwareIpv4Upstream = mSoftwareUpstream;
+        if (ns != null && ns.linkProperties != null && !ns.linkProperties.hasIpv4Address()) {
+            for (String iface : ns.linkProperties.getAllInterfaceNames()) {
+                if (is464XlatInterface(iface)) {
+                    mSoftwareIpv4Upstream = iface;
+                    break;
+                }
+            }
+        }
+        readNetdClientStats();
         if (!isUsingBpf()) return;
 
         int upstreamIndex = 0;
@@ -1284,6 +1347,7 @@ public class BpfCoordinator {
         if (upstreamIndex == 0) {
             mIpv4UpstreamIndices.clear();
             mIpv4UpstreamInfo = null;
+            readNetdClientStats();
             return;
         }
 
@@ -1294,6 +1358,7 @@ public class BpfCoordinator {
                 mIpv4UpstreamIndices.put((Inet4Address) addr, upstreamIndex);
             }
         }
+        readNetdClientStats();
     }
 
     private boolean is464XlatInterface(@NonNull String ifaceName) {
@@ -1399,6 +1464,12 @@ public class BpfCoordinator {
 
         pw.println("Client accounting:");
         pw.increaseIndent();
+        pw.println("software service: " + (mOemNetd == null ? "disconnected" : "connected"));
+        pw.println("software snapshots: " + mSoftwareStatsReads
+                + ", read failures: " + mSoftwareStatsReadFailures
+                + ", baselines: " + mSoftwareClientBaselines.size());
+        pw.println("software upstream: " + mSoftwareUpstream);
+        pw.println("software IPv4 upstream: " + mSoftwareIpv4Upstream);
         pw.println("mismatch count: " + mClientStatsMismatchCount);
         pw.println("attributed: last poll; unclassified: cumulative pending balance");
         if (mLastClientAttributedStats.size() == 0) {
@@ -2662,7 +2733,124 @@ public class BpfCoordinator {
         // TODO: Count the used limit quota for notifying data limit reached.
     }
 
+    @Nullable
+    private NetworkStats readNetdClientStats() {
+        if (mOemNetd == null) {
+            try {
+                mOemNetd = mDeps.getOemNetd();
+            } catch (RemoteException e) {
+                mSoftwareStatsReadFailures++;
+                mLog.w("Unable to reconnect client accounting: " + e);
+                return null;
+            }
+            if (mOemNetd == null) return null;
+            mClientAccountingEnabled = true;
+        }
+        final String upstream = mSoftwareUpstream;
+        final ArrayList<TetherClientStatsParcel> request = new ArrayList<>();
+        for (Map.Entry<IpServer, HashMap<Inet4Address, ClientInfo>> group
+                : mTetherClients.entrySet()) {
+            final InterfaceParams params = group.getKey().getInterfaceParams();
+            if (params == null || mSoftwareIpv4Upstream == null) continue;
+            final String downstream = params.name;
+            final int type = mDownstreamTypes.get(params.index, TETHERING_INVALID);
+            if (downstream == null || type == TETHERING_INVALID) continue;
+            for (ClientInfo client : group.getValue().values()) {
+                final TetherClientStatsParcel parcel = new TetherClientStatsParcel();
+                parcel.upstream = mSoftwareIpv4Upstream;
+                parcel.downstream = downstream;
+                parcel.address = client.clientAddress.getHostAddress();
+                parcel.tag = TetheredClient.makeStatsTag(client.clientMac, type);
+                request.add(parcel);
+            }
+        }
+        for (Map.Entry<IpServer, HashMap<Inet6Address, MacAddress>> group
+                : mSoftwareIpv6Clients.entrySet()) {
+            final InterfaceParams params = group.getKey().getInterfaceParams();
+            if (params == null) continue;
+            final int type = mDownstreamTypes.get(params.index, TETHERING_INVALID);
+            if (type == TETHERING_INVALID) continue;
+            for (Map.Entry<Inet6Address, MacAddress> client : group.getValue().entrySet()) {
+                if (upstream == null) continue;
+                final TetherClientStatsParcel parcel = new TetherClientStatsParcel();
+                parcel.upstream = upstream;
+                parcel.downstream = params.name;
+                parcel.address = client.getKey().getHostAddress();
+                parcel.tag = TetheredClient.makeStatsTag(client.getValue(), type);
+                request.add(parcel);
+            }
+        }
+        try {
+            final TetherClientStatsParcel[] result = mOemNetd.tetherClientStatsUpdate(
+                    request.toArray(new TetherClientStatsParcel[0]),
+                    mAcknowledgedRetiredSoftwareCounters);
+            if (result == null) {
+                mSoftwareStatsReadFailures++;
+                return null;
+            }
+            NetworkStats stats = new NetworkStats(0L, result.length);
+            final HashMap<String, ForwardedStats> baselines = new HashMap<>();
+            final ArrayList<Long> retired = new ArrayList<>();
+            for (TetherClientStatsParcel parcel : result) {
+                if (parcel == null || parcel.upstream == null || parcel.downstream == null
+                        || parcel.address == null || parcel.tag <= 0 || parcel.rxBytes < 0
+                        || parcel.rxPackets < 0 || parcel.txBytes < 0 || parcel.txPackets < 0) {
+                    mSoftwareStatsReadFailures++;
+                    return null;
+                }
+                final String key = parcel.upstream + "/" + parcel.downstream + "/"
+                        + parcel.address + "/" + parcel.tag + "/" + parcel.generation;
+                if (baselines.containsKey(key)) {
+                    mSoftwareStatsReadFailures++;
+                    return null;
+                }
+                final ForwardedStats current = new ForwardedStats(parcel.rxBytes,
+                        parcel.rxPackets, parcel.txBytes, parcel.txPackets);
+                final ForwardedStats base = mSoftwareClientBaselines.get(key);
+                // A decreasing counter in the same generation is not a new lifetime.
+                if (base != null && (current.rxBytes < base.rxBytes
+                        || current.rxPackets < base.rxPackets || current.txBytes < base.txBytes
+                        || current.txPackets < base.txPackets)) {
+                    mSoftwareStatsReadFailures++;
+                    return null;
+                }
+                final ForwardedStats delta = base == null ? current : current.subtract(base);
+                baselines.put(key, current);
+                if (parcel.retired) retired.add(parcel.generation);
+                stats = stats.addEntry(new NetworkStats.Entry(parcel.upstream, UID_TETHERING,
+                        SET_DEFAULT, parcel.tag, METERED_NO, ROAMING_NO, DEFAULT_NETWORK_NO,
+                        delta.rxBytes, delta.rxPackets, delta.txBytes, delta.txPackets, 0L));
+            }
+            if (mStatsProvider == null) return null;
+            mStatsProvider.accumulateDiff(new NetworkStats(0L, 0), stats);
+            mSoftwareClientBaselines.clear();
+            mSoftwareClientBaselines.putAll(baselines);
+            mSoftwareStatsReads++;
+            mAcknowledgedRetiredSoftwareCounters = new long[retired.size()];
+            for (int i = 0; i < retired.size(); i++) {
+                mAcknowledgedRetiredSoftwareCounters[i] = retired.get(i);
+            }
+            return stats;
+        } catch (RemoteException e) {
+            mSoftwareStatsReadFailures++;
+            mOemNetd = null;
+            mLog.w("Disconnected from netd client stats: " + e);
+            return null;
+        } catch (RuntimeException e) {
+            mSoftwareStatsReadFailures++;
+            mLog.w("Unable to read netd client stats: " + e);
+            return null;
+        }
+    }
+
     private void updateForwardedStats() {
+        // Offloaded packets bypass netfilter. Software counters are complementary, including
+        // packets forwarded while a BPF rule map is full. Never replace an entire BPF snapshot
+        // with software traffic, or wait for a BPF mismatch before installing software rules.
+        // netd already reports software interface totals through NetworkStatsService.
+        // readNetdClientStats adds only tagged entries and commits their baselines together.
+        readNetdClientStats();
+        if (!isUsingBpf()) return;
         // Read client counters first. The packet programs update the upstream counter before the
         // client counter, so the following upstream snapshot is guaranteed to be at least as new
         // for packets racing with this poll. Their deltas can still span different polls,

@@ -533,6 +533,8 @@ public class TetheringTest {
             // can use a mock.
             mEventListener = listener;
             mUpstreamNetworkMonitor = spy(super.makeUpstreamNetworkMonitor(ctx, h, log, listener));
+            // This suite tests tethering, not the device's protected VPN preference.
+            doReturn(false).when(mUpstreamNetworkMonitor).isAllowedToUseVpnUpstreams();
             return mUpstreamNetworkMonitor;
         }
 
@@ -2628,6 +2630,21 @@ public class TetheringTest {
         callback2.expectUpstreamChanged(NULL_NETWORK);
         callback2.expectOffloadStatusChanged(TETHER_HARDWARE_OFFLOAD_STOPPED);
         callback.assertNoCallback();
+    }
+
+    @Test
+    public void testClientAccountingKeepsHardwareOffloadStopped() throws Exception {
+        when(mBpfCoordinator.isClientAccountingAvailable()).thenReturn(true);
+        initTetheringOnTestThread();
+        initTetheringUpstream(buildMobileDualStackUpstreamState());
+        final TetheringRequest request = createTetheringRequest(TETHERING_WIFI);
+        mTethering.startTethering(request, TEST_CALLER_PKG, null);
+        mTethering.interfaceStatusChanged(TEST_WLAN_IFNAME, true);
+        mLooper.dispatchAll();
+        sendSoftApEvent(WIFI_AP_STATE_ENABLED, request, TEST_WLAN_IFNAME);
+        mLooper.dispatchAll();
+        verify(mOffloadCtrl, never()).start();
+        verify(mOffloadCtrl, atLeastOnce()).stop();
     }
 
     @Test
