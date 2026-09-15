@@ -83,6 +83,7 @@ import static org.mockito.Mockito.argThat;
 import static org.mockito.Mockito.clearInvocations;
 import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.reset;
 import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.times;
@@ -129,6 +130,8 @@ import com.android.net.module.util.U32;
 import com.android.net.module.util.bpf.Tether4Key;
 import com.android.net.module.util.bpf.Tether4Value;
 import com.android.net.module.util.bpf.TetherClientStatsKey;
+import com.android.internal.net.IOemNetd;
+import com.android.internal.net.TetherClientStatsParcel;
 import com.android.net.module.util.bpf.TetherStatsValue;
 import com.android.net.module.util.ip.ConntrackMonitor;
 import com.android.net.module.util.ip.ConntrackMonitor.ConntrackEventConsumer;
@@ -509,6 +512,12 @@ public class BpfCoordinatorTest {
                     @NonNull
                     public INetd getNetd() {
                         return mNetd;
+                    }
+
+                    @Nullable
+                    public IOemNetd getOemNetd() {
+                        // Tests explicitly install a software accounting service when needed.
+                        return null;
                     }
 
                     @NonNull
@@ -1052,6 +1061,57 @@ public class BpfCoordinatorTest {
 
         mTetherStatsProvider.pushTetherStats();
         mTetherStatsProviderCb.expectNotifyStatsUpdated(expectedIfaceStats, expectedUidStats);
+    }
+
+    @Test
+    public void testSoftwareClientStatsComplementBpfAndDeduplicateSnapshots() throws Exception {
+        setupFunctioningNetdInterface();
+        final IOemNetd oem = mock(IOemNetd.class);
+        doReturn(oem).when(mDeps).getOemNetd();
+        final BpfCoordinator coordinator = makeBpfCoordinator();
+        final int upstream = 100;
+        final String iface = "rmnet_data0";
+        coordinator.maybeAddUpstreamToLookupTable(upstream, iface);
+        final TetherClientStatsParcel software = new TetherClientStatsParcel();
+        software.upstream = iface;
+        software.downstream = "wlan0";
+        software.address = "192.0.2.2";
+        software.tag = TetheredClient.makeStatsTag(MAC_A, TETHERING_WIFI);
+        software.generation = 1;
+        software.rxBytes = 50;
+        software.rxPackets = 1;
+        software.txBytes = 60;
+        software.txPackets = 1;
+        doReturn(new TetherClientStatsParcel[]{software}).when(oem)
+                .tetherClientStatsUpdate(any(), any());
+        updateClientStatsEntry(new TetherClientStatsKey(upstream, DOWNSTREAM_IFINDEX, MAC_A),
+                400, 4, 700, 7);
+        updateStatsEntriesAndWaitForUpdate(new TetherStatsParcel[]{
+                buildTestTetherStatsParcel(upstream, 400, 4, 700, 7)});
+        updateStatsEntriesAndWaitForUpdate(new TetherStatsParcel[]{
+                buildTestTetherStatsParcel(upstream, 400, 4, 700, 7)});
+        mTetherStatsProvider.pushTetherStats();
+        mTetherStatsProviderCb.expectNotifyStatsUpdated(
+                new NetworkStats(0L, 1).addEntry(buildTestEntry(
+                        STATS_PER_IFACE, iface, 400, 4, 700, 7)),
+                new NetworkStats(0L, 2)
+                        .addEntry(buildTestEntry(STATS_PER_UID, iface, 400, 4, 700, 7))
+                        .addEntry(buildTestClientEntry(iface, MAC_A, 450, 5, 760, 8)));
+
+        // Recreating the counters starts a new lifetime, even if the values happen to equal
+        // the previous snapshot. Repeated reads within that lifetime still count once.
+        software.generation = 2;
+        updateStatsEntriesAndWaitForUpdate(new TetherStatsParcel[]{
+                buildTestTetherStatsParcel(upstream, 400, 4, 700, 7)});
+        updateStatsEntriesAndWaitForUpdate(new TetherStatsParcel[]{
+                buildTestTetherStatsParcel(upstream, 400, 4, 700, 7)});
+        mTetherStatsProvider.pushTetherStats();
+        mTetherStatsProviderCb.expectNotifyStatsUpdated(
+                new NetworkStats(0L, 1).addEntry(buildTestEntry(
+                        STATS_PER_IFACE, iface, 0, 0, 0, 0)),
+                new NetworkStats(0L, 2)
+                        .addEntry(buildTestEntry(STATS_PER_UID, iface, 0, 0, 0, 0))
+                        .addEntry(buildTestClientEntry(iface, MAC_A, 50, 1, 60, 1)));
     }
 
     @Test
@@ -1682,6 +1742,64 @@ public class BpfCoordinatorTest {
         when(mTetherConfig.isBpfOffloadEnabled()).thenReturn(false);
 
         checkBpfDisabled();
+    }
+
+    @Test
+    public void testSoftwareAccountingWithBpfDisabledTracksIpv6AndPolls() throws Exception {
+        when(mTetherConfig.isBpfOffloadEnabled()).thenReturn(false);
+        final IOemNetd oem = mock(IOemNetd.class);
+        doReturn(oem).when(mDeps).getOemNetd();
+        doReturn(new TetherClientStatsParcel[0]).when(oem).tetherClientStatsUpdate(any(), any());
+        final BpfCoordinator coordinator = makeBpfCoordinator();
+        final LinkProperties lp = new LinkProperties();
+        lp.setInterfaceName("rmnet_data0");
+        coordinator.updateUpstreamNetworkState(new UpstreamNetworkState(lp, null, null));
+        final InetAddress address = InetAddresses.parseNumericAddress("2001:db8::2");
+        recvNewNeigh(DOWNSTREAM_IFINDEX, address, NUD_REACHABLE, MAC_A);
+        final ArgumentCaptor<TetherClientStatsParcel[]> requests =
+                ArgumentCaptor.forClass(TetherClientStatsParcel[].class);
+        verify(oem, org.mockito.Mockito.atLeastOnce()).tetherClientStatsUpdate(
+                requests.capture(), any());
+        final TetherClientStatsParcel[] last = requests.getValue();
+        assertEquals(1, last.length);
+        assertEquals(address.getHostAddress(), last[0].address);
+        assertEquals(TetheredClient.makeStatsTag(MAC_A, TETHERING_WIFI), last[0].tag);
+        final LinkProperties clat = new LinkProperties();
+        clat.setInterfaceName("v4-rmnet_data0");
+        clat.addLinkAddress(new LinkAddress("192.0.0.4/32"));
+        lp.addStackedLink(clat);
+        coordinator.updateUpstreamNetworkState(new UpstreamNetworkState(lp, null, null));
+        recvNewNeigh(DOWNSTREAM_IFINDEX, InetAddresses.parseNumericAddress("192.0.2.2"),
+                NUD_REACHABLE, MAC_A);
+        verify(oem, org.mockito.Mockito.atLeastOnce()).tetherClientStatsUpdate(
+                requests.capture(), any());
+        final TetherClientStatsParcel[] dualStack = requests.getValue();
+        assertEquals(2, dualStack.length);
+        for (TetherClientStatsParcel client : dualStack) {
+            assertEquals(client.address.contains(":") ? "rmnet_data0" : "v4-rmnet_data0",
+                    client.upstream);
+        }
+        clearInvocations(oem);
+        mTestLooper.moveTimeForward(DEFAULT_TETHER_OFFLOAD_POLL_INTERVAL_MS);
+        waitForIdle();
+        verify(oem).tetherClientStatsUpdate(any(), any());
+        verifyNeverTetherOffloadGetStats();
+        verifyNeverAddDownstreamRule();
+        doThrow(new android.os.RemoteException("service restart")).when(oem)
+                .tetherClientStatsUpdate(any(), any());
+        mTestLooper.moveTimeForward(DEFAULT_TETHER_OFFLOAD_POLL_INTERVAL_MS);
+        waitForIdle();
+        assertTrue(coordinator.isClientAccountingAvailable());
+        doReturn(new TetherClientStatsParcel[0]).when(oem).tetherClientStatsUpdate(any(), any());
+        clearInvocations(oem);
+        mTestLooper.moveTimeForward(DEFAULT_TETHER_OFFLOAD_POLL_INTERVAL_MS);
+        waitForIdle();
+        verify(oem).tetherClientStatsUpdate(any(), any());
+        coordinator.removeIpServer(mIpServer);
+        clearInvocations(oem);
+        mTestLooper.moveTimeForward(DEFAULT_TETHER_OFFLOAD_POLL_INTERVAL_MS);
+        waitForIdle();
+        verifyNoMoreInteractions(oem);
     }
 
     @Test
