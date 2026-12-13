@@ -263,6 +263,11 @@ public class BpfCoordinator {
     // TODO: Add IPv6 rule count.
     private final SparseArray<Integer> mRule4CountOnUpstream = new SparseArray<>();
 
+    private static final long MAP_FULL_RETRY_NS = 5_000_000_000L;
+    private final long[] mMapRetryAfter = new long[2];
+    private final long[] mMapFullFailures = new long[2];
+    private final long[] mMapSkippedAdds = new long[2];
+
     /**
      * Tracks the current number of tethering connections and the maximum
      * observed since the last metrics collection. Used to provide insights
@@ -1054,8 +1059,14 @@ public class BpfCoordinator {
      *
      * @return true iff the map was modified, false if the key already exists or there was an error.
      */
-    private boolean tetherOffloadRuleAdd(boolean downstream, @NonNull Tether4Key key,
+    @VisibleForTesting
+    boolean tetherOffloadRuleAdd(boolean downstream, @NonNull Tether4Key key,
             @NonNull Tether4Value value) {
+        final int direction = downstream ? 1 : 0;
+        if (mDeps.elapsedRealtimeNanos() < mMapRetryAfter[direction]) {
+            mMapSkippedAdds[direction]++;
+            return false;
+        }
         try {
             if (downstream) {
                 mBpfDownstream4Map.insertEntry(key, value);
@@ -1074,7 +1085,18 @@ public class BpfCoordinator {
                 mBpfUpstream4Map.insertEntry(key, value);
             }
         } catch (ErrnoException e) {
-            mLog.e("Could not insert entry (" + key + ", " + value + "): " + e);
+            if (e.errno == OsConstants.E2BIG) {
+                mMapFullFailures[direction]++;
+                mMapRetryAfter[direction] = mDeps.elapsedRealtimeNanos() + MAP_FULL_RETRY_NS;
+                // A full map is a recoverable condition: the caller falls back to software
+                // forwarding and retries after stale entries are removed. Keep this diagnostic
+                // out of the warning stream because high connection churn can make it frequent.
+                mLog.v((downstream ? "Downstream" : "Upstream")
+                        + " IPv4 offload map full; retrying after deletion or in 5 seconds"
+                        + "; failures=" + mMapFullFailures[direction]);
+            } else {
+                mLog.e("Could not insert entry (" + key + ", " + value + "): " + e);
+            }
             return false;
         } catch (IllegalStateException e) {
             // Silent if the rule already exists. Note that the errno EEXIST was rethrown as
@@ -1091,10 +1113,12 @@ public class BpfCoordinator {
      * @param key the key to delete.
      * @return true iff the map was modified, false if the key did not exist or there was an error.
      */
-    private boolean tetherOffloadRuleRemove(boolean downstream, @NonNull Tether4Key key) {
+    @VisibleForTesting
+    boolean tetherOffloadRuleRemove(boolean downstream, @NonNull Tether4Key key) {
         try {
             if (downstream) {
                 if (!mBpfDownstream4Map.deleteEntry(key)) return false;  // Rule did not exist
+                mMapRetryAfter[1] = 0;
 
                 // Decrease the rule count while a deleting rule is not using a given upstream
                 // interface anymore.
@@ -1117,6 +1141,7 @@ public class BpfCoordinator {
                 }
             } else {
                 if (!mBpfUpstream4Map.deleteEntry(key)) return false;  // Rule did not exist
+                mMapRetryAfter[0] = 0;
             }
         } catch (ErrnoException e) {
             mLog.e("Could not delete entry (key: " + key + ")", e);
@@ -1222,6 +1247,27 @@ public class BpfCoordinator {
         return name + "{" + (m != null ? "OK" : "ERROR") + "}";
     }
 
+    private String ipv4MapStatus(boolean downstream) {
+        final int direction = downstream ? 1 : 0;
+        final IBpfMap<Tether4Key, Tether4Value> map =
+                downstream ? mBpfDownstream4Map : mBpfUpstream4Map;
+        final int[] count = {0};
+        String entries = "unknown";
+        if (map != null) {
+            try {
+                map.forEach((key, value) -> count[0]++);
+                entries = Integer.toString(count[0]);
+            } catch (ErrnoException e) {
+                // Diagnostics must not hide the rest of the dump if a map cannot be read.
+            }
+        }
+        return (downstream ? "downstream4" : "upstream4") + "{entries=" + entries
+                + ", fullFailures=" + mMapFullFailures[direction]
+                + ", skippedAdds=" + mMapSkippedAdds[direction]
+                + ", retryPending=" + (mDeps.elapsedRealtimeNanos() < mMapRetryAfter[direction])
+                + "}";
+    }
+
     @Override
     public String toString() {
         return String.join(", ", new String[]{
@@ -1232,6 +1278,8 @@ public class BpfCoordinator {
             mapStatus(mBpfStatsMap, "mBpfStatsMap"),
             mapStatus(mBpfLimitMap, "mBpfLimitMap"),
             mapStatus(mBpfDevMap, "mBpfDevMap"),
+            ipv4MapStatus(false),
+            ipv4MapStatus(true),
             "mCurrentConnectionCount=" + mCurrentConnectionCount,
             "mLastMaxConnectionCount=" + mLastMaxConnectionCount
         });
@@ -1751,12 +1799,11 @@ public class BpfCoordinator {
 
         // The rules should be paired on upstream and downstream map because they are added by
         // conntrack events which have bidirectional information.
-        // TODO: Consider figuring out a way to fix. Probably delete all rules to fallback.
+        // Still remove every matching rule if an earlier partial insertion left an orphan.
         if (deleteUpstreamRuleKeys.size() != deleteDownstreamRuleKeys.size()) {
             Log.wtf(TAG, "The deleting rule numbers are different on upstream4 and downstream4 ("
                     + "upstream: " + deleteUpstreamRuleKeys.size() + ", "
                     + "downstream: " + deleteDownstreamRuleKeys.size() + ").");
-            return;
         }
 
         // Delete the rules which are related with the given client.
@@ -2927,9 +2974,11 @@ public class BpfCoordinator {
             final boolean addedDownstream = tetherOffloadRuleAdd(
                     DOWNSTREAM, downstream4Key, downstream4Value);
             if (addedUpstream != addedDownstream) {
-                Log.wtf(TAG, "The bidirectional rules should be added concurrently ("
-                        + "upstream: " + addedUpstream
-                        + ", downstream: " + addedDownstream + ")");
+                // A full map can reject one direction. Remove both halves so this flow
+                // consistently falls back to normal forwarding and does not strand a slot.
+                tetherOffloadRuleRemove(UPSTREAM, upstream4Key);
+                tetherOffloadRuleRemove(DOWNSTREAM, downstream4Key);
+                maybeClearLimit(upstreamIndex);
                 return;
             }
         }
@@ -3445,7 +3494,7 @@ public class BpfCoordinator {
 
     // Update CTA_TUPLE_ORIG timeout for a given conntrack entry. Note that there will also be
     // coming a conntrack event to notify updated timeout.
-    private void updateConntrackTimeout(byte proto, Inet4Address src4, short srcPort,
+    private boolean updateConntrackTimeout(byte proto, Inet4Address src4, short srcPort,
             Inet4Address dst4, short dstPort) {
         if (src4 == null || dst4 == null) {
             mLog.e("Either source or destination IPv4 address is invalid ("
@@ -3454,7 +3503,7 @@ public class BpfCoordinator {
                     + "srcPort: " + Short.toUnsignedInt(srcPort) + ", "
                     + "dst4: " + dst4 + ", "
                     + "dstPort: " + Short.toUnsignedInt(dstPort) + ")");
-            return;
+            return true;
         }
 
         // TODO: consider acquiring the timeout setting from nf_conntrack_* variables.
@@ -3468,6 +3517,7 @@ public class BpfCoordinator {
                 proto, src4, (int) srcPort, dst4, (int) dstPort, timeoutSec);
         try {
             NetlinkUtils.sendOneShotKernelMessage(OsConstants.NETLINK_NETFILTER, msg);
+            return true;
         } catch (ErrnoException e) {
             // Lower the log level for the entry not existing. The conntrack entry may have been
             // deleted and not handled by the conntrack event monitor yet. In other words, the
@@ -3484,9 +3534,14 @@ public class BpfCoordinator {
                     + "msg: " + NetlinkConstants.hexify(msg) + ", "
                     + "e: " + e;
             if (OsConstants.ENOENT == e.errno) {
-                mLog.w(errMsg);
+                // The conntrack event can race this periodic refresh. The entry is already
+                // gone, so the corresponding BPF rule is stale and must be removed to prevent
+                // the offload map from filling with orphaned entries.
+                mLog.v(errMsg);
+                return false;
             } else {
                 mLog.e(errMsg);
+                return true;
             }
         }
     }
@@ -3499,8 +3554,10 @@ public class BpfCoordinator {
         // both directions for TCP.
         tetherOffloadRuleForEach(UPSTREAM, (k, v) -> {
             if ((now - v.lastUsed) / 1_000_000 < CONNTRACK_TIMEOUT_UPDATE_INTERVAL_MS) {
-                updateConntrackTimeout((byte) k.l4proto, k.src4, (short) k.srcPort, k.dst4,
-                        (short) k.dstPort);
+                if (!updateConntrackTimeout((byte) k.l4proto, k.src4, (short) k.srcPort, k.dst4,
+                        (short) k.dstPort)) {
+                    tetherOffloadRuleRemove(UPSTREAM, k);
+                }
             }
         });
 
@@ -3509,8 +3566,10 @@ public class BpfCoordinator {
         // which is opposite direction for downstream map value.
         tetherOffloadRuleForEach(DOWNSTREAM, (k, v) -> {
             if ((now - v.lastUsed) / 1_000_000 < CONNTRACK_TIMEOUT_UPDATE_INTERVAL_MS) {
-                updateConntrackTimeout((byte) k.l4proto, (Inet4Address) v.dst46, (short) v.dstPort,
-                        (Inet4Address) v.src46, (short) v.srcPort);
+                if (!updateConntrackTimeout((byte) k.l4proto, (Inet4Address) v.dst46,
+                        (short) v.dstPort, (Inet4Address) v.src46, (short) v.srcPort)) {
+                    tetherOffloadRuleRemove(DOWNSTREAM, k);
+                }
             }
         });
     }

@@ -81,6 +81,8 @@ import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.argThat;
 import static org.mockito.Mockito.clearInvocations;
+import static org.mockito.Mockito.doCallRealMethod;
+import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.mock;
@@ -108,6 +110,8 @@ import android.net.TetherStatsParcel;
 import android.net.ip.IpServer;
 import android.os.Handler;
 import android.os.test.TestLooper;
+import android.system.ErrnoException;
+import android.system.OsConstants;
 import android.util.ArrayMap;
 import android.util.ArraySet;
 import android.util.IndentingPrintWriter;
@@ -1031,6 +1035,33 @@ public class BpfCoordinatorTest {
     @Test
     public void testTetherOffloadGetStats() throws Exception {
         checkTetherOffloadGetStats();
+    }
+
+    @Test
+    public void testIpv4MapFull_backoffAndRecovery() throws Exception {
+        final BpfCoordinator coordinator = makeBpfCoordinator();
+        final Tether4Key key = new TestUpstream4Key.Builder().build();
+        final Tether4Value value = makeUpstream4Value(PUBLIC_PORT);
+        doThrow(new ErrnoException("insert", OsConstants.E2BIG))
+                .when(mBpfUpstream4Map).insertEntry(key, value);
+        assertFalse(coordinator.tetherOffloadRuleAdd(false, key, value));
+        assertFalse(coordinator.tetherOffloadRuleAdd(false, key, value));
+        verify(mBpfUpstream4Map, times(1)).insertEntry(key, value);
+        assertTrue(coordinator.toString().contains("fullFailures=1, skippedAdds=1"));
+
+        // A periodic probe can resume insertion even when no deletion event was received.
+        mElapsedRealtimeNanos += 5_000_000_000L;
+        doCallRealMethod().when(mBpfUpstream4Map).insertEntry(key, value);
+        assertTrue(coordinator.tetherOffloadRuleAdd(false, key, value));
+        assertNotNull(mBpfUpstream4Map.getValue(key));
+
+        // A successful deletion allows an immediate retry, without waiting for the timer.
+        doThrow(new ErrnoException("insert", OsConstants.E2BIG))
+                .when(mBpfUpstream4Map).insertEntry(key, value);
+        assertFalse(coordinator.tetherOffloadRuleAdd(false, key, value));
+        assertTrue(coordinator.tetherOffloadRuleRemove(false, key));
+        doCallRealMethod().when(mBpfUpstream4Map).insertEntry(key, value);
+        assertTrue(coordinator.tetherOffloadRuleAdd(false, key, value));
     }
 
     @Test
@@ -2718,6 +2749,29 @@ public class BpfCoordinatorTest {
 
         // Check that both rule set A and B were added.
         checkRule4ExistInUpstreamDownstreamMap();
+    }
+
+    @Test
+    public void testTetherOffloadRule4_fullMapRollsBackPair() throws Exception {
+        final BpfCoordinator coordinator = makeBpfCoordinator();
+        addDownstreamAndClientInformationTo(coordinator, DOWNSTREAM_IFINDEX);
+        setUpstreamInformationTo(coordinator, UPSTREAM_IFINDEX);
+        doThrow(new ErrnoException("insert", OsConstants.E2BIG))
+                .when(mBpfDownstream4Map).insertEntry(any(), any());
+        mConsumer.accept(CONNTRACK_EVENT_A);
+        assertNull(mBpfUpstream4Map.getValue(UPSTREAM4_RULE_KEY_A));
+        assertNull(mBpfDownstream4Map.getValue(DOWNSTREAM4_RULE_KEY_A));
+    }
+
+    @Test
+    public void testTetherOffloadRule4Clear_orphanStillRemoved() throws Exception {
+        final BpfCoordinator coordinator = makeBpfCoordinator();
+        addDownstreamAndClientInformationTo(coordinator, DOWNSTREAM_IFINDEX);
+        setUpstreamInformationTo(coordinator, UPSTREAM_IFINDEX);
+        mConsumer.accept(CONNTRACK_EVENT_A);
+        mBpfUpstream4Map.deleteEntry(UPSTREAM4_RULE_KEY_A);
+        coordinator.tetherOffloadClientClear(mIpServer);
+        assertNull(mBpfDownstream4Map.getValue(DOWNSTREAM4_RULE_KEY_A));
     }
 
     @Test
