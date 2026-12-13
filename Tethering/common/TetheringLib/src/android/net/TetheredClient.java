@@ -94,8 +94,8 @@ public final class TetheredClient implements Parcelable {
 
     /**
      * Get the tag used by NetworkStats to attribute tethering usage to this client.
-     * @hide
      */
+    @Hide
     public int getStatsTag() {
         return mStatsTag;
     }
@@ -256,7 +256,7 @@ public final class TetheredClient implements Parcelable {
                 + "}";
     }
 
-    /** @hide */
+    @Hide
     public static int makeStatsTag(@NonNull MacAddress macAddress, int tetheringType) {
         int hash = 0x811c9dc5;
         final byte[] bytes = macAddress.toByteArray();
