@@ -546,7 +546,6 @@ public class BpfCoordinator {
 
         /** Get client stats BPF map. */
         @Nullable public IBpfMap<TetherClientStatsKey, TetherStatsValue> getBpfClientStatsMap() {
-            if (!isAtLeastS()) return null;
             try {
                 return new BpfMap<>(TETHER_CLIENT_STATS_MAP_PATH,
                     TetherClientStatsKey.class, TetherStatsValue.class);
