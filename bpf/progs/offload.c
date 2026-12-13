@@ -371,9 +371,17 @@ DEFINE_BPF_PROG_KVER_RANGE(schedcls, tether_upstream6_rawip, AID_NETWORK_STACK, 
 
 // ----- IPv4 Support -----
 
-DEFINE_BPF_MAP_GRW(tether_downstream4_map, HASH, Tether4Key, Tether4Value, 1024, AID_NETWORK_STACK)
+// Modern clients can easily keep more than 1K concurrent IPv4 NAT entries
+// (for example when a tethered laptop or phone opens many short-lived HTTPS
+// connections). Once this map is full, rule insertion fails with E2BIG and
+// subsequent traffic cannot be attributed to a tethered client.
+#define TETHER4_MAP_SIZE 8192
 
-DEFINE_BPF_MAP_GRW(tether_upstream4_map, HASH, Tether4Key, Tether4Value, 1024, AID_NETWORK_STACK)
+DEFINE_BPF_MAP_GRW(tether_downstream4_map, HASH, Tether4Key, Tether4Value,
+                   TETHER4_MAP_SIZE, AID_NETWORK_STACK)
+
+DEFINE_BPF_MAP_GRW(tether_upstream4_map, HASH, Tether4Key, Tether4Value,
+                   TETHER4_MAP_SIZE, AID_NETWORK_STACK)
 
 function long do_forward4_bottom(struct __sk_buff* skb,
                                  const int l2_header_size,
