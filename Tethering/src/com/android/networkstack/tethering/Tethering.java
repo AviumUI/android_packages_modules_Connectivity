@@ -2633,6 +2633,13 @@ public class Tethering {
         // OffloadController implementation.
         class OffloadWrapper {
             public void start() {
+                if (mBpfCoordinator.isClientAccountingAvailable()) {
+                    // The hardware HAL reports interface totals only. Retain BPF acceleration
+                    // and software forwarding, where both paths identify each client.
+                    mOffloadController.stop();
+                    updateOffloadStatus(TETHER_HARDWARE_OFFLOAD_STOPPED);
+                    return;
+                }
                 final int status = mOffloadController.start() ? TETHER_HARDWARE_OFFLOAD_STARTED
                         : TETHER_HARDWARE_OFFLOAD_FAILED;
                 updateOffloadStatus(status);

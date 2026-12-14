@@ -74,6 +74,7 @@ java_defaults {
         "android.hidl.manager-V1.2-java",
         "net-utils-service-connectivity",
         "netd-client",
+        "oemnetd_aidl_tethering",
         "tetheringstatsprotos",
         "dnsresolver_aidl_interface-V18-java",
         "dnsresolver_unstable_aidl_interface-java",
