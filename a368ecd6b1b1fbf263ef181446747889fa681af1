@@ -1,0 +1,38 @@
+{
+  "comments": [
+    {
+      "unresolved": false,
+      "key": {
+        "uuid": "92bd5b64_eff2110c",
+        "filename": "service/src/com/android/server/ConnectivityService.java",
+        "patchSetId": 2
+      },
+      "lineNbr": 12913,
+      "author": {
+        "id": 1000000
+      },
+      "writtenOn": "2026-12-18T05:30:27Z",
+      "side": 1,
+      "message": "无条件对所有非 VPN 网络调用 `updateAllowedUidsForNetwork(nai)` 会导致不带 `NET_CAPABILITY_NOT_RESTRICTED` 的受限网络（`getUidsDisallowedByPolicyForNetwork` 返回空列表）被生成 `[0, Integer.MAX_VALUE]` 全量 UID 范围下发至 Netd，破坏受限/显式 allowedUids 网络的 UID 隔离；应跳过受限及自带 allowedUids 的网络，并在配置未变化时跳过重复下发。",
+      "revId": "a368ecd6b1b1fbf263ef181446747889fa681af1",
+      "serverId": "1ec6b3db-b2c1-4fa4-84a2-4c7efe89ba71"
+    },
+    {
+      "unresolved": false,
+      "key": {
+        "uuid": "88c8bed3_0804d4c6",
+        "filename": "service/src/com/android/server/ConnectivityService.java",
+        "patchSetId": 2
+      },
+      "lineNbr": 13363,
+      "author": {
+        "id": 1000000
+      },
+      "writtenOn": "2026-12-18T05:30:27Z",
+      "side": 1,
+      "message": "`makeDefaultForApps()` 仅处理应用/资料级默认网络，在此调用全局 `updateUidDefaultNetworkRules(newDefaultNetwork)` 会把除该应用网络外的所有网络（含系统默认网络）降级为非默认优先级，破坏全局路由；应删除此处调用，仅保留 `makeDefaultNetwork()` 中的调用。",
+      "revId": "a368ecd6b1b1fbf263ef181446747889fa681af1",
+      "serverId": "1ec6b3db-b2c1-4fa4-84a2-4c7efe89ba71"
+    }
+  ]
+}
