@@ -1856,7 +1856,8 @@ public class NetworkStatsService extends INetworkStatsService.Stub {
                 if (tag == TAG_NONE) {
                     return getFromUidSince(start, s -> s.getHistory(template, null, uid, set, tag,
                             fields, start, end, mAccessLevel, mCallingUid));
-                } else if (uid == Binder.getCallingUid()) {
+                } else if (uid == Binder.getCallingUid()
+                        || mAccessLevel >= NetworkStatsAccess.Level.DEVICE) {
                     return getFromUidTagSince(start, s -> s.getHistory(template, null, uid, set,
                             tag, fields, start, end, mAccessLevel, mCallingUid));
                 } else {

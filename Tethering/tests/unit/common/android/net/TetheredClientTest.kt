@@ -52,7 +52,7 @@ class TetheredClientTest {
     @Test
     fun testParceling() {
         assertParcelSane(TEST_ADDRINFO1, fieldCount = 2)
-        assertParcelSane(makeTestClient(), fieldCount = 3)
+        assertParcelSane(makeTestClient(), fieldCount = 4)
     }
 
     @Test
@@ -105,6 +105,34 @@ class TetheredClientTest {
         assertEquals(TEST_MACADDR, makeTestClient().macAddress)
         assertEquals(listOf(TEST_ADDRINFO1, TEST_ADDRINFO2), makeTestClient().addresses)
         assertEquals(TETHERING_BLUETOOTH, makeTestClient().tetheringType)
+        assertEquals(
+            TetheredClient.makeStatsTag(TEST_MACADDR, TETHERING_BLUETOOTH),
+            makeTestClient().statsTag,
+        )
+    }
+
+    @Test
+    fun testStatsTag_usesStableMacIdentityAcrossIpv4AndIpv6Changes() {
+        val ipv4Client = TetheredClient(
+            TEST_MACADDR,
+            listOf(TEST_ADDRINFO1),
+            TETHERING_BLUETOOTH,
+        )
+        val ipv6Client = TetheredClient(
+            TEST_MACADDR,
+            listOf(TEST_ADDRINFO2),
+            TETHERING_BLUETOOTH,
+        )
+
+        assertEquals(ipv4Client.statsTag, ipv6Client.statsTag)
+        assertNotEquals(
+            ipv4Client.statsTag,
+            TetheredClient(
+                TEST_OTHER_MACADDR,
+                listOf(TEST_ADDRINFO2),
+                TETHERING_BLUETOOTH,
+            ).statsTag,
+        )
     }
 
     @Test

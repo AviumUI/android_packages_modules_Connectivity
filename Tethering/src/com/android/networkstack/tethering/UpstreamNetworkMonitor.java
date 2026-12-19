@@ -226,7 +226,8 @@ public class UpstreamNetworkMonitor {
         }
     }
 
-    private boolean isAllowedToUseVpnUpstreams() {
+    @VisibleForTesting
+    boolean isAllowedToUseVpnUpstreams() {
         return Settings.Secure.getInt(mContext.getContentResolver(),
                 TETHERING_ALLOW_VPN_UPSTREAMS, 0) == 1;
     }
