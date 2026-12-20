@@ -134,12 +134,18 @@ public class NetlinkUtils {
         if (response != null && response.getNlMsgError() != null) {
             final int errno = response.getNlMsgError().error;
             if (errno != 0) {
+                final int absErrno = Math.abs(errno);
                 // TODO: consider ignoring EINVAL (-22), which appears to be
                 // normal when probing a neighbor for which the kernel does
                 // not already have / no longer has a link layer address.
-                Log.e(TAG, "receiveNetlinkAck, errmsg=" + response.toString());
+                // ENOENT is an expected race when refreshing or deleting kernel state
+                // (such as conntrack entries) that has already expired; callers log it
+                // when unexpected for their operation.
+                if (absErrno != OsConstants.ENOENT) {
+                    Log.e(TAG, "receiveNetlinkAck, errmsg=" + response.toString());
+                }
                 // Note: convert kernel errnos (negative) into userspace errnos (positive).
-                throw new ErrnoException(response.toString(), Math.abs(errno));
+                throw new ErrnoException(response.toString(), absErrno);
             }
         } else {
             final String errmsg;

@@ -396,6 +396,11 @@ public class BpfCoordinatorTest {
                 return this;
             }
 
+            public Builder setLastUsed(long lastUsed) {
+                mLastUsed = lastUsed;
+                return this;
+            }
+
             public Tether4Value build() {
                 return new Tether4Value(mOif, mEthDstMac, mEthSrcMac, mEthProto, mPmtu,
                         mSrc46, mDst46, mSrcPort, mDstPort, mLastUsed);
@@ -2659,6 +2664,183 @@ public class BpfCoordinatorTest {
         final Tether4Value udpValue = new TestDownstream4Value.Builder().build();
 
         checkRefreshConntrackTimeout(bpfDownstream4Map, tcpKey, tcpValue, udpKey, udpValue);
+    }
+
+    @Test
+    @IgnoreUpTo(Build.VERSION_CODES.R)
+    public void testRefreshConntrackTimeout_bidirectionalRefreshesOnce() throws Exception {
+        final long validTime = (CONNTRACK_TIMEOUT_UPDATE_INTERVAL_MS - 1) * 1_000_000L;
+        final byte[] expectedNetlinkTcp = ConntrackMessage.newIPv4TimeoutUpdateRequest(
+                IPPROTO_TCP, PRIVATE_ADDR, (int) PRIVATE_PORT, REMOTE_ADDR,
+                (int) REMOTE_PORT, NF_CONNTRACK_TCP_TIMEOUT_ESTABLISHED);
+
+        final MockitoSession mockSession = ExtendedMockito.mockitoSession()
+                .mockStatic(NetlinkUtils.class)
+                .startMocking();
+        try {
+            final BpfCoordinator coordinator = makeBpfCoordinator();
+            initBpfCoordinatorForRule4(coordinator);
+            mConsumer.accept(CONNTRACK_EVENT_A);
+
+            setElapsedRealtimeNanos(validTime);
+            mTestLooper.moveTimeForward(CONNTRACK_TIMEOUT_UPDATE_INTERVAL_MS);
+            waitForIdle();
+
+            ExtendedMockito.verify(() -> NetlinkUtils.sendOneShotKernelMessage(
+                    eq(NETLINK_NETFILTER), eq(expectedNetlinkTcp)), times(1));
+            ExtendedMockito.verifyNoMoreInteractions(staticMockMarker(NetlinkUtils.class));
+            assertEquals(UPSTREAM4_RULE_VALUE_A, mBpfUpstream4Map.getValue(UPSTREAM4_RULE_KEY_A));
+            assertEquals(DOWNSTREAM4_RULE_VALUE_A,
+                    mBpfDownstream4Map.getValue(DOWNSTREAM4_RULE_KEY_A));
+            assertNotNull(mBpfLimitMap.getValue(new S32(UPSTREAM_IFINDEX)));
+        } finally {
+            mockSession.finishMocking();
+        }
+    }
+
+    @Test
+    @IgnoreUpTo(Build.VERSION_CODES.R)
+    public void testRefreshConntrackTimeout_upstreamEnoentEvictsPairAndClearsLimit()
+            throws Exception {
+        final long validTime = (CONNTRACK_TIMEOUT_UPDATE_INTERVAL_MS - 1) * 1_000_000L;
+        final byte[] expectedNetlinkTcp = ConntrackMessage.newIPv4TimeoutUpdateRequest(
+                IPPROTO_TCP, PRIVATE_ADDR, (int) PRIVATE_PORT, REMOTE_ADDR,
+                (int) REMOTE_PORT, NF_CONNTRACK_TCP_TIMEOUT_ESTABLISHED);
+
+        final MockitoSession mockSession = ExtendedMockito.mockitoSession()
+                .mockStatic(NetlinkUtils.class)
+                .startMocking();
+        try {
+            ExtendedMockito.doThrow(new ErrnoException("ENOENT", OsConstants.ENOENT))
+                    .when(() -> NetlinkUtils.sendOneShotKernelMessage(
+                            eq(NETLINK_NETFILTER), eq(expectedNetlinkTcp)));
+
+            final BpfCoordinator coordinator = makeBpfCoordinator();
+            initBpfCoordinatorForRule4(coordinator);
+            mConsumer.accept(CONNTRACK_EVENT_A);
+            assertNotNull(mBpfLimitMap.getValue(new S32(UPSTREAM_IFINDEX)));
+            assertNotNull(mBpfStatsMap.getValue(new S32(UPSTREAM_IFINDEX)));
+
+            setElapsedRealtimeNanos(validTime);
+            mTestLooper.moveTimeForward(CONNTRACK_TIMEOUT_UPDATE_INTERVAL_MS);
+            waitForIdle();
+
+            // Must skip duplicate downstream refresh after handling upstream ENOENT.
+            ExtendedMockito.verify(() -> NetlinkUtils.sendOneShotKernelMessage(
+                    eq(NETLINK_NETFILTER), eq(expectedNetlinkTcp)), times(1));
+            ExtendedMockito.verifyNoMoreInteractions(staticMockMarker(NetlinkUtils.class));
+            assertNull(mBpfUpstream4Map.getValue(UPSTREAM4_RULE_KEY_A));
+            assertNull(mBpfDownstream4Map.getValue(DOWNSTREAM4_RULE_KEY_A));
+            assertNull(mBpfLimitMap.getValue(new S32(UPSTREAM_IFINDEX)));
+            assertNull(mBpfStatsMap.getValue(new S32(UPSTREAM_IFINDEX)));
+        } finally {
+            mockSession.finishMocking();
+        }
+    }
+
+    @Test
+    @IgnoreUpTo(Build.VERSION_CODES.R)
+    public void testRefreshConntrackTimeout_downstreamOnlyEnoentEvictsPairAndClearsLimit()
+            throws Exception {
+        final long now = (CONNTRACK_TIMEOUT_UPDATE_INTERVAL_MS + 10) * 1_000_000L;
+        final long activeDownstreamLastUsed =
+                (CONNTRACK_TIMEOUT_UPDATE_INTERVAL_MS + 5) * 1_000_000L;
+        final byte[] expectedNetlinkTcp = ConntrackMessage.newIPv4TimeoutUpdateRequest(
+                IPPROTO_TCP, PRIVATE_ADDR, (int) PRIVATE_PORT, REMOTE_ADDR,
+                (int) REMOTE_PORT, NF_CONNTRACK_TCP_TIMEOUT_ESTABLISHED);
+
+        final MockitoSession mockSession = ExtendedMockito.mockitoSession()
+                .mockStatic(NetlinkUtils.class)
+                .startMocking();
+        try {
+            ExtendedMockito.doThrow(new ErrnoException("ENOENT", OsConstants.ENOENT))
+                    .when(() -> NetlinkUtils.sendOneShotKernelMessage(
+                            eq(NETLINK_NETFILTER), eq(expectedNetlinkTcp)));
+
+            final BpfCoordinator coordinator = makeBpfCoordinator();
+            initBpfCoordinatorForRule4(coordinator);
+            mConsumer.accept(CONNTRACK_EVENT_A);
+            // Keep upstream lastUsed=0 (expired at `now`), mark only downstream as active.
+            mBpfDownstream4Map.updateEntry(DOWNSTREAM4_RULE_KEY_A,
+                    new TestDownstream4Value.Builder()
+                            .setLastUsed(activeDownstreamLastUsed)
+                            .build());
+            assertNotNull(mBpfLimitMap.getValue(new S32(UPSTREAM_IFINDEX)));
+            assertNotNull(mBpfStatsMap.getValue(new S32(UPSTREAM_IFINDEX)));
+
+            setElapsedRealtimeNanos(now);
+            mTestLooper.moveTimeForward(CONNTRACK_TIMEOUT_UPDATE_INTERVAL_MS);
+            waitForIdle();
+
+            ExtendedMockito.verify(() -> NetlinkUtils.sendOneShotKernelMessage(
+                    eq(NETLINK_NETFILTER), eq(expectedNetlinkTcp)), times(1));
+            ExtendedMockito.verifyNoMoreInteractions(staticMockMarker(NetlinkUtils.class));
+            assertNull(mBpfUpstream4Map.getValue(UPSTREAM4_RULE_KEY_A));
+            assertNull(mBpfDownstream4Map.getValue(DOWNSTREAM4_RULE_KEY_A));
+            assertNull(mBpfLimitMap.getValue(new S32(UPSTREAM_IFINDEX)));
+            assertNull(mBpfStatsMap.getValue(new S32(UPSTREAM_IFINDEX)));
+        } finally {
+            mockSession.finishMocking();
+        }
+    }
+
+    @Test
+    @IgnoreUpTo(Build.VERSION_CODES.R)
+    public void testRefreshConntrackTimeout_nonEnoentErrorKeepsBothRules() throws Exception {
+        final long validTime = (CONNTRACK_TIMEOUT_UPDATE_INTERVAL_MS - 1) * 1_000_000L;
+        final byte[] expectedNetlinkTcp = ConntrackMessage.newIPv4TimeoutUpdateRequest(
+                IPPROTO_TCP, PRIVATE_ADDR, (int) PRIVATE_PORT, REMOTE_ADDR,
+                (int) REMOTE_PORT, NF_CONNTRACK_TCP_TIMEOUT_ESTABLISHED);
+
+        final MockitoSession mockSession = ExtendedMockito.mockitoSession()
+                .mockStatic(NetlinkUtils.class)
+                .startMocking();
+        try {
+            ExtendedMockito.doThrow(new ErrnoException("EPERM", OsConstants.EPERM))
+                    .when(() -> NetlinkUtils.sendOneShotKernelMessage(
+                            eq(NETLINK_NETFILTER), eq(expectedNetlinkTcp)));
+
+            final BpfCoordinator coordinator = makeBpfCoordinator();
+            initBpfCoordinatorForRule4(coordinator);
+            mConsumer.accept(CONNTRACK_EVENT_A);
+
+            setElapsedRealtimeNanos(validTime);
+            mTestLooper.moveTimeForward(CONNTRACK_TIMEOUT_UPDATE_INTERVAL_MS);
+            waitForIdle();
+
+            ExtendedMockito.verify(() -> NetlinkUtils.sendOneShotKernelMessage(
+                    eq(NETLINK_NETFILTER), eq(expectedNetlinkTcp)), times(1));
+            ExtendedMockito.verifyNoMoreInteractions(staticMockMarker(NetlinkUtils.class));
+            assertEquals(UPSTREAM4_RULE_VALUE_A, mBpfUpstream4Map.getValue(UPSTREAM4_RULE_KEY_A));
+            assertEquals(DOWNSTREAM4_RULE_VALUE_A,
+                    mBpfDownstream4Map.getValue(DOWNSTREAM4_RULE_KEY_A));
+            assertNotNull(mBpfLimitMap.getValue(new S32(UPSTREAM_IFINDEX)));
+            assertNotNull(mBpfStatsMap.getValue(new S32(UPSTREAM_IFINDEX)));
+        } finally {
+            mockSession.finishMocking();
+        }
+    }
+
+    @Test
+    @IgnoreUpTo(Build.VERSION_CODES.R)
+    public void testConntrackDelete_asymmetricDownstreamStillClearsLimit() throws Exception {
+        final BpfCoordinator coordinator = makeBpfCoordinator();
+        initBpfCoordinatorForRule4(coordinator);
+        mConsumer.accept(CONNTRACK_EVENT_A);
+        assertNotNull(mBpfLimitMap.getValue(new S32(UPSTREAM_IFINDEX)));
+        assertNotNull(mBpfStatsMap.getValue(new S32(UPSTREAM_IFINDEX)));
+
+        // Simulate an already-missing upstream entry before IPCTNL_MSG_CT_DELETE arrives.
+        mBpfUpstream4Map.deleteEntry(UPSTREAM4_RULE_KEY_A);
+        mConsumer.accept(new TestConntrackEvent.Builder()
+                .setMsgType(IPCTNL_MSG_CT_DELETE)
+                .setProto(IPPROTO_TCP)
+                .build());
+
+        assertNull(mBpfUpstream4Map.getValue(UPSTREAM4_RULE_KEY_A));
+        assertNull(mBpfDownstream4Map.getValue(DOWNSTREAM4_RULE_KEY_A));
+        assertNull(mBpfLimitMap.getValue(new S32(UPSTREAM_IFINDEX)));
+        assertNull(mBpfStatsMap.getValue(new S32(UPSTREAM_IFINDEX)));
     }
 
     @Test
