@@ -2953,6 +2953,9 @@ public class BpfCoordinator {
                     Log.wtf(TAG, "The bidirectional rules should be removed concurrently ("
                             + "upstream: " + deletedUpstream
                             + ", downstream: " + deletedDownstream + ")");
+                    if (deletedDownstream) {
+                        maybeClearLimit(upstreamIndex);
+                    }
                     return;
                 }
 
@@ -3492,6 +3495,31 @@ public class BpfCoordinator {
         return Math.max(DEFAULT_TETHER_OFFLOAD_POLL_INTERVAL_MS, configInterval);
     }
 
+    @Nullable
+    private static Tether4Key makePairedDownstream4Key(
+            @NonNull Tether4Key upstreamKey, @NonNull Tether4Value upstreamValue) {
+        if (!(upstreamValue.dst46 instanceof Inet4Address)
+                || !(upstreamValue.src46 instanceof Inet4Address)) {
+            return null;
+        }
+        return new Tether4Key(upstreamValue.oif, NULL_MAC_ADDRESS /* dstMac (rawip) */,
+                upstreamKey.l4proto, (Inet4Address) upstreamValue.dst46,
+                (Inet4Address) upstreamValue.src46, upstreamValue.dstPort, upstreamValue.srcPort);
+    }
+
+    @Nullable
+    private static Tether4Key makePairedUpstream4Key(
+            @NonNull Tether4Key downstreamKey, @NonNull Tether4Value downstreamValue) {
+        if (!(downstreamValue.dst46 instanceof Inet4Address)
+                || !(downstreamValue.src46 instanceof Inet4Address)) {
+            return null;
+        }
+        return new Tether4Key(downstreamValue.oif, downstreamValue.ethSrcMac,
+                downstreamKey.l4proto, (Inet4Address) downstreamValue.dst46,
+                (Inet4Address) downstreamValue.src46, downstreamValue.dstPort,
+                downstreamValue.srcPort);
+    }
+
     // Update CTA_TUPLE_ORIG timeout for a given conntrack entry. Note that there will also be
     // coming a conntrack event to notify updated timeout.
     private boolean updateConntrackTimeout(byte proto, Inet4Address src4, short srcPort,
@@ -3519,59 +3547,87 @@ public class BpfCoordinator {
             NetlinkUtils.sendOneShotKernelMessage(OsConstants.NETLINK_NETFILTER, msg);
             return true;
         } catch (ErrnoException e) {
-            // Lower the log level for the entry not existing. The conntrack entry may have been
-            // deleted and not handled by the conntrack event monitor yet. In other words, the
-            // rule has not been deleted from the BPF map yet. Deleting a non-existent entry may
-            // happen during the conntrack timeout refreshing iteration. Note that ENOENT may be
-            // a real error but is hard to distinguish.
-            // TODO: Figure out a better way to handle this.
-            final String errMsg = "Failed to update conntrack entry ("
+            if (OsConstants.ENOENT == e.errno) {
+                // The conntrack event can race this periodic refresh. The entry is already
+                // gone, so the corresponding BPF rule pair is stale and must be removed to
+                // prevent the offload map from filling with orphaned entries. Avoid dumping
+                // per-flow hex payloads here; refreshAllConntrackTimeouts() logs a summary.
+                return false;
+            }
+            mLog.e("Failed to update conntrack entry ("
                     + "proto: " + proto + ", "
                     + "src4: " + src4 + ", "
                     + "srcPort: " + Short.toUnsignedInt(srcPort) + ", "
                     + "dst4: " + dst4 + ", "
                     + "dstPort: " + Short.toUnsignedInt(dstPort) + "), "
                     + "msg: " + NetlinkConstants.hexify(msg) + ", "
-                    + "e: " + e;
-            if (OsConstants.ENOENT == e.errno) {
-                // The conntrack event can race this periodic refresh. The entry is already
-                // gone, so the corresponding BPF rule is stale and must be removed to prevent
-                // the offload map from filling with orphaned entries.
-                mLog.v(errMsg);
-                return false;
-            } else {
-                mLog.e(errMsg);
-                return true;
-            }
+                    + "e: " + e);
+            return true;
         }
     }
 
     private void refreshAllConntrackTimeouts() {
         final long now = mDeps.elapsedRealtimeNanos();
+        final HashSet<Tether4Key> handledDownstreamKeys = new HashSet<>();
+        final ArrayList<Tether4Key> staleUpstreamKeys = new ArrayList<>();
+        final ArrayList<Tether4Key> staleDownstreamKeys = new ArrayList<>();
 
-        // TODO: Consider ignoring TCP traffic on upstream and monitor on downstream only
-        // because TCP is a bidirectional traffic. Probably don't need to extend timeout by
-        // both directions for TCP.
         tetherOffloadRuleForEach(UPSTREAM, (k, v) -> {
             if ((now - v.lastUsed) / 1_000_000 < CONNTRACK_TIMEOUT_UPDATE_INTERVAL_MS) {
+                final Tether4Key downstreamKey = makePairedDownstream4Key(k, v);
+                if (downstreamKey != null) {
+                    handledDownstreamKeys.add(downstreamKey);
+                }
                 if (!updateConntrackTimeout((byte) k.l4proto, k.src4, (short) k.srcPort, k.dst4,
                         (short) k.dstPort)) {
-                    tetherOffloadRuleRemove(UPSTREAM, k);
+                    staleUpstreamKeys.add(k);
+                    if (downstreamKey != null) {
+                        staleDownstreamKeys.add(downstreamKey);
+                    }
                 }
             }
         });
 
         // Reverse the source and destination {address, port} from downstream value because
-        // #updateConntrackTimeout refresh the timeout of netlink attribute CTA_TUPLE_ORIG
+        // #updateConntrackTimeout refreshes the timeout of netlink attribute CTA_TUPLE_ORIG
         // which is opposite direction for downstream map value.
         tetherOffloadRuleForEach(DOWNSTREAM, (k, v) -> {
+            if (handledDownstreamKeys.contains(k)) return;
             if ((now - v.lastUsed) / 1_000_000 < CONNTRACK_TIMEOUT_UPDATE_INTERVAL_MS) {
+                if (!(v.dst46 instanceof Inet4Address) || !(v.src46 instanceof Inet4Address)) {
+                    return;
+                }
                 if (!updateConntrackTimeout((byte) k.l4proto, (Inet4Address) v.dst46,
                         (short) v.dstPort, (Inet4Address) v.src46, (short) v.srcPort)) {
-                    tetherOffloadRuleRemove(DOWNSTREAM, k);
+                    staleDownstreamKeys.add(k);
+                    final Tether4Key upstreamKey = makePairedUpstream4Key(k, v);
+                    if (upstreamKey != null) {
+                        staleUpstreamKeys.add(upstreamKey);
+                    }
                 }
             }
         });
+
+        // Delete stale rules after map iteration completes to avoid mutating maps mid-forEach.
+        final ArraySet<Integer> affectedUpstreams = new ArraySet<>();
+        int staleEvictedCount = 0;
+        for (final Tether4Key k : staleUpstreamKeys) {
+            if (tetherOffloadRuleRemove(UPSTREAM, k)) {
+                staleEvictedCount++;
+            }
+        }
+        for (final Tether4Key k : staleDownstreamKeys) {
+            if (tetherOffloadRuleRemove(DOWNSTREAM, k)) {
+                staleEvictedCount++;
+                affectedUpstreams.add((int) k.iif);
+            }
+        }
+        for (final int upstreamIfindex : affectedUpstreams) {
+            maybeClearLimit(upstreamIfindex);
+        }
+        if (staleEvictedCount > 0) {
+            mLog.v("Evicted " + staleEvictedCount + " stale conntrack offload rule(s) on ENOENT");
+        }
     }
 
     private void uploadConntrackMetricsSample() {
